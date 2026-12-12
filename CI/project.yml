@@ -1,0 +1,61 @@
+name: AlBayanCI
+options:
+  bundleIdPrefix: ci.albayan
+  deploymentTarget:
+    iOS: "17.0"
+packages:
+  AlBayan:
+    path: ../
+targets:
+  AlBayanHost:
+    type: application
+    platform: iOS
+    sources:
+      - Host
+    dependencies:
+      - package: AlBayan
+    info:
+      path: Host/Info.plist
+      properties:
+        CFBundleDisplayName: شيخ
+        UILaunchStoryboardName: ""
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        NSMicrophoneUsageDescription: يستخدم شيخ الميكروفون للمكالمة الصوتية والإملاء على الجهاز.
+        NSSpeechRecognitionUsageDescription: يستخدم شيخ التعرف على الكلام على الجهاز لتفريغ صوتك والمقاطع التي ترفعها.
+        NSPhotoLibraryUsageDescription: تختار بنفسك مقطعاً من صورك ليحلله شيخ على الجهاز.
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: ci.albayan.host
+        TARGETED_DEVICE_FAMILY: "2"
+        SWIFT_VERSION: "5.0"
+        CODE_SIGNING_ALLOWED: "NO"
+  AlBayanUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - UITests
+    dependencies:
+      - target: AlBayanHost
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: ci.albayan.host.uitests
+        TARGETED_DEVICE_FAMILY: "2"
+        SWIFT_VERSION: "5.0"
+        TEST_TARGET_NAME: AlBayanHost
+        CODE_SIGNING_ALLOWED: "NO"
+schemes:
+  AlBayanHost:
+    build:
+      targets:
+        AlBayanHost: all
+        AlBayanUITests: [test]
+    test:
+      targets:
+        - AlBayanUITests
+      gatherCoverageData: false

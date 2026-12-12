@@ -802,9 +802,21 @@ final class AppModel: ObservableObject {
                 lastTopicReligious: lastTopicReligious)
             let prediction = plan.prediction
             let wordCount = SheikhDialogue.words(value).count
+            let webWords: [String] = ["سلام", "هلا", "مرحبا", "صباح", "مساء",
+                         "مبسوط", "تعبان", "زعلان", "ضايج", "فرحان",
+                         "تكلمنا", "ذاكرتك", "تتذكر", "حفظت عني",
+                         "موضوعنا"]
+            let isWebIntent: Bool = prediction.intentConfidence >= 0.75
+                && !SheikhDialogue.isReligious(value)
+                && !WebIntent.hasReligiousGuard(value)
+                && !webWords.contains(where: { (word: String) -> Bool in
+                    value.contains(word)
+                })
             switch prediction.intent {
-            case .greeting, .social
-                where prediction.intentConfidence >= 0.70
+            case .greeting where prediction.intentConfidence >= 0.70
+                    && wordCount <= 8
+                    && !SheikhDialogue.isReligious(value),
+                 .social where prediction.intentConfidence >= 0.70
                     && wordCount <= 8
                     && !SheikhDialogue.isReligious(value):
                 await replyDialogue(
@@ -832,8 +844,9 @@ final class AppModel: ObservableObject {
                                     speakAnswer: speakAnswer)
                 }
                 return
-            case .lesson, .quiz
-                where prediction.intentConfidence >= 0.75
+            case .lesson where prediction.intentConfidence >= 0.75
+                    && prediction.topic != .general,
+                 .quiz where prediction.intentConfidence >= 0.75
                     && prediction.topic != .general:
                 let prefix = prediction.intent == .lesson
                     ? "درس " : "اختبرني في "
@@ -850,15 +863,7 @@ final class AppModel: ObservableObject {
                     && !WebIntent.isPersonQuestion(value):
                 await answer(text, speakAnswer: speakAnswer)
                 return
-            case .person, .fact
-                where prediction.intentConfidence >= 0.75
-                    && !SheikhDialogue.isReligious(value)
-                    && !WebIntent.hasReligiousGuard(value)
-                    && !["سلام", "هلا", "مرحبا", "صباح", "مساء",
-                         "مبسوط", "تعبان", "زعلان", "ضايج", "فرحان",
-                         "تكلمنا", "ذاكرتك", "تتذكر", "حفظت عني",
-                         "موضوعنا"].contains(where: {
-                             value.contains($0) }):
+            case .person where isWebIntent, .fact where isWebIntent:
                 await answerWeb(text, original: text,
                                 speakAnswer: speakAnswer)
                 return

@@ -28,9 +28,12 @@ struct SheikhVideoFile: Transferable {
     let url: URL
     static var transferRepresentation: some TransferRepresentation {
         FileRepresentation(importedContentType: .movie) { received in
+            let ext: String = received.file.pathExtension.isEmpty
+                ? "mov" : received.file.pathExtension
+            let name: String = "sheikh-video-" + UUID().uuidString
+                + "." + ext
             let copy = FileManager.default.temporaryDirectory
-                .appendingPathComponent(
-                    "sheikh-video-\(UUID().uuidString).\(received.file.pathExtension.isEmpty ? "mov" : received.file.pathExtension)")
+                .appendingPathComponent(name)
             try FileManager.default.copyItem(at: received.file, to: copy)
             return SheikhVideoFile(url: copy)
         }
@@ -70,7 +73,7 @@ struct SheikhVideoContext: Codable {
 
 struct SheikhVideoAnalysis {
     var context: SheikhVideoContext
-    var identityCandidates: [(name: String, evidence: String)]
+    var identityCandidates: [SheikhVideo.IdentityCandidate]
 }
 
 enum SheikhVideoError: LocalizedError {
@@ -87,6 +90,13 @@ enum SheikhVideoError: LocalizedError {
 }
 
 enum SheikhVideo {
+    typealias Segment = (time: Double, end: Double,
+                         text: String, confidence: Double)
+    typealias Utterance = (time: Double, text: String,
+                           confidence: Double)
+    typealias SoundEvent = (time: Double, label: String,
+                            confidence: Double)
+    typealias IdentityCandidate = (name: String, evidence: String)
     static let maxBytes: Int64 = 2_000_000_000
     static let maxAnalyzedSeconds: Double = 3 * 3600
     static let maxSampledFrames = 72
@@ -106,22 +116,24 @@ enum SheikhVideo {
         url: URL,
         progress: @escaping @MainActor (Double, String) -> Void
     ) async throws -> SheikhVideoAnalysis {
-        let size = (try? FileManager.default.attributesOfItem(
-            atPath: url.path)[.size] as? NSNumber)?.int64Value ?? 0
+        let attributes = try? FileManager.default.attributesOfItem(
+            atPath: url.path)
+        let size: Int64 = (attributes?[.size] as? NSNumber)?
+            .int64Value ?? 0
         guard size <= maxBytes else {
             throw SheikhVideoError.tooLarge(
                 "الملف أكبر من سقف التحليل على الجهاز (2GB)؛ قصّ المقطع أو اختر نسخة أصغر.")
         }
         let asset = AVURLAsset(url: url)
         await progress(0.03, "أقرأ بيانات المقطع ومدته…")
-        let duration = try await asset.load(.duration).seconds
+        let duration: Double = try await asset.load(.duration).seconds
         guard duration.isFinite, duration > 0 else {
             throw SheikhVideoError.noVideoTrack
         }
         let videoTracks = try await asset.loadTracks(withMediaType: .video)
         guard !videoTracks.isEmpty else { throw SheikhVideoError.noVideoTrack }
         let audioTracks = try await asset.loadTracks(withMediaType: .audio)
-        let analyzed = min(duration, maxAnalyzedSeconds)
+        let analyzed: Double = min(duration, maxAnalyzedSeconds)
         var limits: [String] = []
         if duration > analyzed {
             limits.append("حللت أول \(stamp(analyzed)) من \(stamp(duration)) بسقف الذاكرة والوقت، لا المقطع كله.")
@@ -130,7 +142,7 @@ enum SheikhVideo {
         var metaArtist: String?
         if let metadata = try? await asset.load(.commonMetadata) {
             for item in metadata {
-                guard let value = item.stringValue,
+                guard let value: String = try? await item.load(.stringValue),
                       !value.trimmingCharacters(in: .whitespaces).isEmpty
                 else { continue }
                 if item.identifier == .commonIdentifierTitle { metaTitle = value }
@@ -149,8 +161,8 @@ enum SheikhVideo {
         generator.maximumSize = CGSize(width: 640, height: 640)
         generator.requestedTimeToleranceBefore = CMTime(seconds: 1, preferredTimescale: 600)
         generator.requestedTimeToleranceAfter = CMTime(seconds: 1, preferredTimescale: 600)
-        let sampleCount = min(maxSampledFrames,
-                              max(4, Int(analyzed / 5) + 1))
+        let sampleCount: Int = min(maxSampledFrames,
+                                   max(4, Int(analyzed / 5) + 1))
         var events: [SheikhVideoEvent] = []
         var ocrLines: [String] = []
         var lastPrint: [Double]?
@@ -158,14 +170,18 @@ enum SheikhVideo {
         var kept = 0
         for index in 0..<sampleCount {
             try Task.checkCancellation()
-            let time = analyzed * Double(index) / Double(max(1, sampleCount - 1))
+            let time: Double = analyzed * Double(index)
+                / Double(max(1, sampleCount - 1))
             await progress(0.08 + 0.34 * Double(index) / Double(sampleCount),
                            "أفحص الإطارات والمشاهد \(index + 1)/\(sampleCount)…")
             guard let image = try? await generator.image(
                 at: CMTime(seconds: time, preferredTimescale: 600)).image
             else { continue }
             let print = fingerprint(image)
-            let changed = lastPrint.map { distance($0, print) > 0.16 } ?? true
+            let changed: Bool = lastPrint.map {
+                (previous: [Double]) -> Bool in
+                distance(previous, print) > 0.16
+            } ?? true
             guard changed || time - lastKept >= 15, kept < maxKeptFrames
             else { continue }
             lastPrint = print
@@ -204,12 +220,12 @@ enum SheikhVideo {
 
         // الصوت: قطع 10 دقائق تُصدَّر مؤقتاً، تفريغ عربي على
         // الجهاز بتوقيتات وتصنيف أصوات، ثم تُحذف القطع.
-        var segments: [(time: Double, end: Double, text: String, confidence: Double)] = []
+        var segments: [Segment] = []
         if audioTracks.isEmpty {
             limits.append("لا مسار صوت في الملف، فلا كلام مفرغاً.")
         } else {
             let chunkSeconds = 600.0
-            let chunks = Int(ceil(analyzed / chunkSeconds))
+            let chunks: Int = Int(ceil(analyzed / chunkSeconds))
             for chunk in 0..<chunks {
                 try Task.checkCancellation()
                 let start = Double(chunk) * chunkSeconds
@@ -225,10 +241,14 @@ enum SheikhVideo {
                 defer { try? FileManager.default.removeItem(at: audioURL) }
                 do {
                     let heard = try await transcribe(audioURL: audioURL)
-                    segments.append(contentsOf: heard.map {
-                        (time: $0.time + start, end: $0.end + start,
-                         text: $0.text, confidence: $0.confidence)
-                    })
+                    let shifted: [Segment] = heard.map {
+                        (segment: Segment) -> Segment in
+                        (time: segment.time + start,
+                         end: segment.end + start,
+                         text: segment.text,
+                         confidence: segment.confidence)
+                    }
+                    segments.append(contentsOf: shifted)
                 } catch is CancellationError {
                     throw CancellationError()
                 } catch {
@@ -249,7 +269,10 @@ enum SheikhVideo {
                 text: utterance.text, confidence: utterance.confidence))
         }
         events.sort { $0.time < $1.time }
-        let transcript = utterances.map { $0.text }.joined(separator: " ")
+        let utteranceTexts: [String] = utterances.map {
+            (utterance: Utterance) -> String in utterance.text
+        }
+        let transcript: String = utteranceTexts.joined(separator: " ")
         if transcript.isEmpty, !audioTracks.isEmpty {
             limits.append("لم يخرج تفريغ كلام واضح؛ قد يكون الصوت ضعيفاً أو غير عربي أو بلا كلام، ولن أخترع كلاماً.")
         }
@@ -283,15 +306,25 @@ enum SheikhVideo {
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
         else { return [] }
         context.draw(image, in: CGRect(x: 0, y: 0, width: side, height: side))
-        return stride(from: 0, to: pixels.count, by: 4).map {
-            (Double(pixels[$0]) + Double(pixels[$0 + 1])
-                + Double(pixels[$0 + 2])) / 765
+        var print: [Double] = []
+        var offset = 0
+        while offset < pixels.count {
+            let sum: Double = Double(pixels[offset])
+                + Double(pixels[offset + 1])
+                + Double(pixels[offset + 2])
+            print.append(sum / 765)
+            offset += 4
         }
+        return print
     }
 
     private static func distance(_ a: [Double], _ b: [Double]) -> Double {
         guard a.count == b.count, !a.isEmpty else { return 1 }
-        return zip(a, b).map { abs($0 - $1) }.reduce(0, +) / Double(a.count)
+        var total: Double = 0
+        for index in a.indices {
+            total += abs(a[index] - b[index])
+        }
+        return total / Double(a.count)
     }
 
     private struct FrameFacts {
@@ -350,8 +383,12 @@ enum SheikhVideo {
             facts.labelConfidence = labelConf.reduce(0, +) / Double(labelConf.count)
         }
         facts.people = humans.results?.count ?? 0
-        facts.rectangles = (rectangles.results ?? [])
-            .filter { $0.confidence > 0.6 }.count
+        var rectangleCount = 0
+        for observation in rectangles.results ?? []
+        where observation.confidence > 0.6 {
+            rectangleCount += 1
+        }
+        facts.rectangles = rectangleCount
         return facts
     }
 
@@ -368,7 +405,7 @@ enum SheikhVideo {
         return map[identifier.lowercased()] ?? identifier
     }
 
-    private final class CancelBox<T> {
+    private final class CancelBox<T>: @unchecked Sendable {
         var value: T?
     }
 
@@ -405,7 +442,7 @@ enum SheikhVideo {
     /// تفريغ عربي على الجهاز فقط؛ إن لم يدعمه الجهاز قيل صراحة
     /// ولم يُرسل الصوت لخادم.
     private static func transcribe(audioURL: URL) async throws
-        -> [(time: Double, end: Double, text: String, confidence: Double)] {
+        -> [Segment] {
         let status = await withCheckedContinuation { continuation in
             SFSpeechRecognizer.requestAuthorization {
                 continuation.resume(returning: $0)
@@ -442,10 +479,13 @@ enum SheikhVideo {
                     }
                     guard let result, result.isFinal else { return }
                     resumed = true
-                    let segments = result.bestTranscription.segments.map {
-                        (time: $0.timestamp, end: $0.timestamp + $0.duration,
-                         text: $0.substring,
-                         confidence: Double($0.confidence))
+                    var segments: [Segment] = []
+                    for part in result.bestTranscription.segments {
+                        segments.append((
+                            time: part.timestamp,
+                            end: part.timestamp + part.duration,
+                            text: part.substring,
+                            confidence: Double(part.confidence)))
                     }
                     continuation.resume(returning: segments)
                 }
@@ -456,7 +496,7 @@ enum SheikhVideo {
     }
 
     private final class SoundObserver: NSObject, SNResultsObserving {
-        var found: [(time: Double, label: String, confidence: Double)] = []
+        var found: [SheikhVideo.SoundEvent] = []
         func request(_ request: SNRequest, didProduce result: SNResult) {
             guard let result = result as? SNClassificationResult,
                   let best = result.classifications.first,
@@ -482,7 +522,7 @@ enum SheikhVideo {
     }
 
     private static func classifySounds(audioURL: URL)
-        -> [(time: Double, label: String, confidence: Double)] {
+        -> [SoundEvent] {
         guard let analyzer = try? SNAudioFileAnalyzer(url: audioURL),
               let request = try? SNClassifySoundRequest(
                 classifierIdentifier: .version1)
@@ -492,8 +532,11 @@ enum SheikhVideo {
         else { return [] }
         analyzer.analyze()
         // دمج المتتابع من النوع نفسه، وسقف عرض.
-        var merged: [(time: Double, label: String, confidence: Double)] = []
-        for item in observer.found.sorted(by: { $0.time < $1.time }) {
+        var merged: [SoundEvent] = []
+        let sortedSounds: [SoundEvent] = observer.found.sorted {
+            (a: SoundEvent, b: SoundEvent) -> Bool in a.time < b.time
+        }
+        for item in sortedSounds {
             if let last = merged.last, last.label == item.label,
                item.time - last.time < 8 { continue }
             merged.append(item)
@@ -503,9 +546,9 @@ enum SheikhVideo {
     }
 
     private static func groupUtterances(
-        _ segments: [(time: Double, end: Double, text: String, confidence: Double)]
-    ) -> [(time: Double, text: String, confidence: Double)] {
-        var utterances: [(time: Double, text: String, confidence: Double)] = []
+        _ segments: [Segment]
+    ) -> [Utterance] {
+        var utterances: [Utterance] = []
         var current: (time: Double, end: Double, text: String, conf: [Double])?
         for segment in segments where !segment.text.trimmingCharacters(
             in: .whitespaces).isEmpty {
@@ -517,16 +560,20 @@ enum SheikhVideo {
                 current = open
             } else {
                 if let open = current {
-                    utterances.append((open.time, open.text,
-                                       open.conf.reduce(0, +) / Double(max(1, open.conf.count))))
+                    let mean: Double = open.conf.reduce(0, +)
+                        / Double(max(1, open.conf.count))
+                    utterances.append((time: open.time, text: open.text,
+                                       confidence: mean))
                 }
                 current = (segment.time, segment.end, segment.text,
                            [segment.confidence])
             }
         }
         if let open = current {
-            utterances.append((open.time, open.text,
-                               open.conf.reduce(0, +) / Double(max(1, open.conf.count))))
+            let mean: Double = open.conf.reduce(0, +)
+                / Double(max(1, open.conf.count))
+            utterances.append((time: open.time, text: open.text,
+                               confidence: mean))
         }
         return utterances
     }
@@ -573,14 +620,17 @@ enum SheikhVideo {
     ]
 
     static func isReligiousClaim(_ text: String) -> Bool {
-        let value = LibraryStore.normalized(text)
-        return religiousMarkers.contains {
-            value.contains(LibraryStore.normalized($0))
+        let value: String = LibraryStore.normalized(text)
+        for marker in religiousMarkers {
+            if value.contains(LibraryStore.normalized(marker)) {
+                return true
+            }
         }
+        return false
     }
 
     static func extractClaims(
-        utterances: [(time: Double, text: String, confidence: Double)]
+        utterances: [Utterance]
     ) -> [SheikhVideoClaim] {
         var scored: [(score: Int, claim: SheikhVideoClaim)] = []
         for utterance in utterances {
@@ -603,21 +653,43 @@ enum SheikhVideo {
                     religious: isReligiousClaim(sentence))))
             }
         }
+        let byScore: [(score: Int, claim: SheikhVideoClaim)] =
+            scored.sorted {
+                (a: (score: Int, claim: SheikhVideoClaim),
+                 b: (score: Int, claim: SheikhVideoClaim)) -> Bool in
+                a.score > b.score
+            }
         var seen = Set<String>()
-        return scored.sorted { $0.score > $1.score }
-            .filter { seen.insert(String(
-                LibraryStore.normalized($0.claim.text).prefix(70))).inserted }
-            .prefix(6).map { $0.claim }
-            .sorted { ($0.time ?? 0) < ($1.time ?? 0) }
+        var picked: [SheikhVideoClaim] = []
+        for entry in byScore {
+            let key: String = String(
+                LibraryStore.normalized(entry.claim.text).prefix(70))
+            if seen.insert(key).inserted {
+                picked.append(entry.claim)
+            }
+            if picked.count >= 6 { break }
+        }
+        return picked.sorted {
+            (a: SheikhVideoClaim, b: SheikhVideoClaim) -> Bool in
+            (a.time ?? 0) < (b.time ?? 0)
+        }
     }
 
     static func claims(fromText text: String) -> [SheikhVideoClaim] {
-        extractClaims(utterances: sentences(from: text).enumerated().map {
-            (time: Double($0.offset), text: $0.element, confidence: 1)
-        }).map {
-            SheikhVideoClaim(time: nil, text: $0.text,
-                             religious: $0.religious)
+        var utterances: [Utterance] = []
+        for (offset, sentence) in sentences(from: text).enumerated() {
+            utterances.append((time: Double(offset), text: sentence,
+                               confidence: 1))
         }
+        let found: [SheikhVideoClaim] = extractClaims(
+            utterances: utterances)
+        var claims: [SheikhVideoClaim] = []
+        for claim in found {
+            claims.append(SheikhVideoClaim(
+                time: nil, text: claim.text,
+                religious: claim.religious))
+        }
+        return claims
     }
 
     /// منهج المتكلم مما قاله فعلاً: عدّ إشارات الاستدلال، لا
@@ -638,9 +710,11 @@ enum SheikhVideo {
         ]
         var found: [String] = []
         for (label, markers) in signals {
-            let count = markers.reduce(0) { sum, marker in
-                sum + value.components(
-                    separatedBy: LibraryStore.normalized(marker)).count - 1
+            var count = 0
+            for marker in markers {
+                let parts: [String] = value.components(
+                    separatedBy: LibraryStore.normalized(marker))
+                count += parts.count - 1
             }
             if count > 0 { found.append("\(label) (\(count))") }
         }
@@ -654,14 +728,15 @@ enum SheikhVideo {
     static func identityCandidates(
         title: String, artist: String?, ocr: [String],
         transcript: String
-    ) -> [(name: String, evidence: String)] {
+    ) -> [IdentityCandidate] {
         var found: [(String, String)] = []
         func add(_ raw: String, _ evidence: String) {
             let name = cleanName(raw)
             guard name.split(separator: " ").count >= 2,
                   name.count >= 7, name.count <= 60,
                   !found.contains(where: {
-                      LibraryStore.normalized($0.0)
+                      (pair: (String, String)) -> Bool in
+                      LibraryStore.normalized(pair.0)
                           == LibraryStore.normalized(name)
                   }) else { return }
             found.append((name, evidence))
@@ -699,12 +774,14 @@ enum SheikhVideo {
         guard let regex = try? NSRegularExpression(pattern: pattern)
         else { return [] }
         let range = NSRange(text.startIndex..., in: text)
-        return regex.matches(in: text, range: range).compactMap { match in
+        var names: [String] = []
+        for match in regex.matches(in: text, range: range) {
             guard match.numberOfRanges > 1,
-                  let range = Range(match.range(at: 1), in: text)
-            else { return nil }
-            return String(text[range])
+                  let found = Range(match.range(at: 1), in: text)
+            else { continue }
+            names.append(String(text[found]))
         }
+        return names
     }
 
     private static func cleanName(_ raw: String) -> String {
@@ -723,15 +800,19 @@ enum SheikhVideo {
 
     /// عبارة دقيقة مميزة من كلامه للبحث عن هويته، لا وجهه.
     static func exactPhrase(_ transcript: String) -> String? {
-        let candidates = sentences(from: transcript)
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { sentence in
-                let words = sentence.split(separator: " ").count
-                return words >= 6 && words <= 16
-                    && !sentence.contains("السلام عليكم")
+        var best: String?
+        for sentence in sentences(from: transcript) {
+            let trimmed: String = sentence.trimmingCharacters(
+                in: .whitespaces)
+            let words: Int = trimmed.split(separator: " ").count
+            guard words >= 6, words <= 16,
+                  !trimmed.contains("السلام عليكم") else { continue }
+            if best == nil || trimmed.count > (best?.count ?? 0) {
+                best = trimmed
             }
-        return candidates.max { $0.count < $1.count }
-            .map { String($0.prefix(160)) }
+        }
+        guard let best else { return nil }
+        return String(best.prefix(160))
     }
 
     // MARK: نص رسمي خارج YouTube وفصول وروابط عامة
@@ -745,16 +826,27 @@ enum SheikhVideo {
         let host = URL(string: record.urlString)?.host?.lowercased() ?? ""
         guard !host.contains("youtube"), !host.contains("youtu.be"),
               record.extracted == true else { return (0, false) }
-        let titleTokens = Set(LibraryStore.tokens(videoTitle)
-            .filter { $0.count >= 4 })
+        var tokenSet = Set<String>()
+        for token in LibraryStore.tokens(videoTitle)
+        where token.count >= 4 {
+            tokenSet.insert(token)
+        }
+        let titleTokens: Set<String> = tokenSet
         guard titleTokens.count >= 2 else { return (0, false) }
         let page = LibraryStore.normalized(
             record.title + " " + (record.fullText ?? record.snippet))
-        let hits = titleTokens.filter { page.contains($0) }.count
+        var hits = 0
+        for token in titleTokens where page.contains(token) {
+            hits += 1
+        }
         let score = Double(hits) / Double(titleTokens.count)
-        let marked = ["تفريغ", "النص الكامل", "نص المحاضرة",
+        let marks: [String] = ["تفريغ", "النص الكامل", "نص المحاضرة",
                       "الموقع الرسمي", "صفحة رسمية", "transcript"]
-            .contains { page.contains(LibraryStore.normalized($0)) }
+        var marked = false
+        for mark in marks
+        where page.contains(LibraryStore.normalized(mark)) {
+            marked = true
+        }
         let length = (record.fullText ?? record.snippet).count
         return (score, score >= 0.6 && marked && length >= 800)
     }
@@ -764,12 +856,15 @@ enum SheikhVideo {
             pattern: "(?:^|\\s)(\\d{1,2}:\\d{2}(?::\\d{2})?)\\s+([^\\n]{3,80}?)(?=\\s+\\d{1,2}:\\d{2}|$)")
         else { return [] }
         let range = NSRange(text.startIndex..., in: text)
-        return regex.matches(in: text, range: range).prefix(12).compactMap {
-            guard let time = Range($0.range(at: 1), in: text),
-                  let label = Range($0.range(at: 2), in: text)
-            else { return nil }
-            return "\(text[time]) \(text[label])"
+        var chapters: [String] = []
+        for match in regex.matches(in: text, range: range).prefix(12) {
+            guard let time = Range(match.range(at: 1), in: text),
+                  let label = Range(match.range(at: 2), in: text)
+            else { continue }
+            chapters.append(String(text[time]) + " "
+                            + String(text[label]))
         }
+        return chapters
     }
 
     static func publicLinks(from text: String) -> [String] {
@@ -777,11 +872,17 @@ enum SheikhVideo {
             pattern: "https?://[^\\s\\)\\]\"'<>]+") else { return [] }
         let range = NSRange(text.startIndex..., in: text)
         var seen = Set<String>()
-        return regex.matches(in: text, range: range).compactMap {
-            guard let range = Range($0.range, in: text) else { return nil }
-            let link = String(text[range])
-            return seen.insert(link).inserted ? link : nil
-        }.prefix(6).map { $0 }
+        var links: [String] = []
+        for match in regex.matches(in: text, range: range) {
+            guard let found = Range(match.range, in: text)
+            else { continue }
+            let link: String = String(text[found])
+            if seen.insert(link).inserted {
+                links.append(link)
+            }
+            if links.count >= 6 { break }
+        }
+        return links
     }
 
     // MARK: موت وشهادة ببوابة صارمة
@@ -799,12 +900,18 @@ enum SheikhVideo {
     static func deathGate(name: String, records: [ExternalRecord],
                           bookEvidence: [DisplayPassage],
                           hasContradiction: Bool) -> DeathGate {
-        let nameTokens = LibraryStore.tokens(name).filter { $0.count >= 4 }
+        var nameTokens: [String] = []
+        for token in LibraryStore.tokens(name) where token.count >= 4 {
+            nameTokens.append(token)
+        }
         func namesHim(_ record: ExternalRecord) -> Bool {
             let text = LibraryStore.normalized(
                 record.title + " " + record.snippet)
-            return nameTokens.filter { text.contains($0) }.count
-                >= min(2, nameTokens.count)
+            var hits = 0
+            for token in nameTokens where text.contains(token) {
+                hits += 1
+            }
+            return hits >= min(2, nameTokens.count)
         }
         let deathWords = ["توفي", "وفاة", "مات", "رحل عن", "نعي"]
         let killWords = ["قتل", "استشهد", "اغتيل", "قصف"]
@@ -815,16 +922,23 @@ enum SheikhVideo {
         for record in records where namesHim(record) {
             let text = LibraryStore.normalized(
                 record.title + " " + record.snippet)
-            if deathWords.contains(where: { text.contains($0) }) {
+            for word in deathWords where text.contains(word) {
                 dead = true
             }
-            if killWords.contains(where: { text.contains($0) }),
-               contextWords.contains(where: { text.contains($0) }) {
-                killed = true
+            var hasKill = false
+            var hasContext = false
+            for word in killWords where text.contains(word) {
+                hasKill = true
             }
+            for word in contextWords where text.contains(word) {
+                hasContext = true
+            }
+            if hasKill, hasContext { killed = true }
         }
-        let bookDescribes = bookEvidence.contains {
-            LibraryStore.normalized($0.text).contains("شهيد")
+        var bookDescribes = false
+        for passage in bookEvidence
+        where LibraryStore.normalized(passage.text).contains("شهيد") {
+            bookDescribes = true
         }
         if killed, bookDescribes, !hasContradiction {
             return .killedMatchingBooks
@@ -834,9 +948,13 @@ enum SheikhVideo {
 
     static func isEndTimes(_ text: String) -> Bool {
         let value = LibraryStore.normalized(text)
-        return ["اخر الزمان", "علامات الساعه", "المهدي", "الدجال",
-                "ياجوج", "نزول عيسي", "الفتن", "اشراط الساعه"]
-            .contains { value.contains($0) }
+        let markers: [String] = ["اخر الزمان", "علامات الساعه",
+                "المهدي", "الدجال", "ياجوج", "نزول عيسي",
+                "الفتن", "اشراط الساعه"]
+        for marker in markers where value.contains(marker) {
+            return true
+        }
+        return false
     }
 }
 
@@ -882,21 +1000,26 @@ final class SheikhExternalMemory {
 
     func remember(subject: String, predicate: String, value: String,
                   record: ExternalRecord, validDays: Int = 180) {
-        let key = LibraryStore.normalized(subject + "|" + predicate)
-        for index in facts.indices
-        where LibraryStore.normalized(
-            facts[index].subject + "|" + facts[index].predicate) == key
-            && !facts[index].superseded
-            && LibraryStore.normalized(facts[index].value)
-                != LibraryStore.normalized(value) {
-            facts[index].superseded = true
+        let key: String = LibraryStore.normalized(
+            subject + "|" + predicate)
+        let normalizedValue: String = LibraryStore.normalized(value)
+        for index in facts.indices {
+            let fact: SheikhExternalFact = facts[index]
+            let factKey: String = LibraryStore.normalized(
+                fact.subject + "|" + fact.predicate)
+            if factKey == key, !fact.superseded,
+               LibraryStore.normalized(fact.value) != normalizedValue {
+                facts[index].superseded = true
+            }
         }
-        guard !facts.contains(where: {
-            !$0.superseded
-                && LibraryStore.normalized($0.subject + "|" + $0.predicate) == key
-                && LibraryStore.normalized($0.value)
-                    == LibraryStore.normalized(value)
-        }) else { return }
+        for fact in facts where !fact.superseded {
+            let factKey: String = LibraryStore.normalized(
+                fact.subject + "|" + fact.predicate)
+            if factKey == key,
+               LibraryStore.normalized(fact.value) == normalizedValue {
+                return
+            }
+        }
         facts.append(SheikhExternalFact(
             subject: subject, predicate: predicate,
             value: String(value.prefix(400)),
@@ -909,12 +1032,18 @@ final class SheikhExternalMemory {
     }
 
     func current(subject: String) -> [SheikhExternalFact] {
-        let value = LibraryStore.normalized(subject)
-        return facts.filter {
-            !$0.superseded
-                && LibraryStore.normalized($0.subject) == value
-                && ($0.validUntil.map { $0 > Date() } ?? true)
+        let value: String = LibraryStore.normalized(subject)
+        var result: [SheikhExternalFact] = []
+        for fact in facts where !fact.superseded {
+            guard LibraryStore.normalized(fact.subject) == value
+            else { continue }
+            if let validUntil = fact.validUntil,
+               validUntil <= Date() {
+                continue
+            }
+            result.append(fact)
         }
+        return result
     }
 
     func clear() {
