@@ -93,7 +93,7 @@ private struct HomeView: View {
 
     var body: some View {
         List {
-            Section("البيان") {
+            Section("شيخ") {
                 Text("عقل خاص في الكود: محلل عربي وTF-IDF وحالة تطبيق وأفعال منظمة، بلا نموذج خارجي أو أوزان. فهمه الحر أضيق من نموذج لغوي؛ قوته الكتب والتحقق والتحكم، وليس نموذج فتوى.")
                 Button("المحادثة والصوت") { Task { await model.perform(.openConversation) } }
                 Button("المكتبة") { Task { await model.perform(.openLibrary) } }
@@ -124,7 +124,7 @@ private struct HomeView: View {
             }
             if let message = model.store.message { Section { Text(message) } }
         }
-        .navigationTitle("البيان")
+        .navigationTitle("شيخ")
     }
 
     private func state(_ book: CatalogBook) -> String {
@@ -347,7 +347,7 @@ private struct ConversationView: View {
         VStack {
             List(model.messages) { message in
                 VStack(alignment: .leading, spacing: 8) {
-                    Text(message.isUser ? "أنت" : "البيان — عقل خاص استخراجي")
+                    Text(message.isUser ? "أنت يا شيخ" : "شيخ — عقل خاص استخراجي")
                         .font(.caption.bold()).foregroundStyle(.secondary)
                     Text(message.text)
                     ForEach(message.passages) { passage in

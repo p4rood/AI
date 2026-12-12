@@ -103,7 +103,7 @@ final class AppModel: ObservableObject {
                     passageID: currentPassage?.id, locator: currentPassage?.locator,
                     visibleElementIDs: visibleElementIDs + actionElements.map(\.id),
                     lastResultIDs: lastResults.map(\.id),
-                    conversation: messages.suffix(10).map { ($0.isUser ? "المستخدم: " : "البيان: ") + $0.text })
+                    conversation: messages.suffix(10).map { ($0.isUser ? "الشيخ المستخدم: " : "شيخ: ") + $0.text })
     }
     func confirmHidePassage() {
         guard let passage = pendingPassageHide else { return }
@@ -131,7 +131,7 @@ final class AppModel: ObservableObject {
             Task { @MainActor in await self?.handle(text, speakAnswer: true) }
         }
         messages = [ChatMessage(isUser: false, text:
-            "أنا عقل البيان الخاص في الكود: محلل عربي وبحث TF-IDF وحالة تطبيق، لا نموذج خارجي ولا أوزان. فهمي الحر أضيق من نموذج لغوي، ولست نموذج فتوى. أبحث في الكتب المثبتة فقط وأعرض مقاطعها بمراجعها، وأنفذ أوامر داخل التطبيق مثل: افتح المكتبة، افتح البخاري، افتح مسلم صفحة 10، ارجع، أوقف الصوت.")]
+            "حياك الله يا شيخ. أنا شيخ، عقل خاص في الكود: محلل عربي وبحث TF-IDF وحالة تطبيق، لا نموذج خارجي ولا أوزان. فهمي الحر أضيق من نموذج لغوي، ولست نموذج فتوى. أبحث في الكتب المثبتة فقط وأعرض مقاطعها بمراجعها، وأنفذ أوامر داخل التطبيق مثل: افتح المكتبة، افتح البخاري، افتح مسلم صفحة 10، ارجع، أوقف الصوت.")]
     }
 
     func perform(_ action: AppAction) async {
@@ -258,9 +258,9 @@ final class AppModel: ObservableObject {
         if trusted.isEmpty {
             messages.append(ChatMessage(
                 isUser: false,
-                text: "لم أجده في مكتبتك. لن أخترع جواباً من خارجها.",
+                text: "يا شيخ، لم أجده في مكتبتك. لن أخترع جواباً من خارجها.",
                 hostilePassages: hostile))
-            if speakAnswer { voice.speak("لم أجده في مكتبتك.") }
+            if speakAnswer { voice.speak("يا شيخ، لم أجده في مكتبتك.") }
             return
         }
         let intent = PrivateBrain.intent(LibraryStore.normalized(query))
@@ -276,7 +276,7 @@ final class AppModel: ObservableObject {
         }
         messages.append(ChatMessage(
             isUser: false,
-            text: "هذه مقاطع وجدتها في كتبك كما في مصادرها الرقمية، بلا شرح من عندي وبلا فتوى. النصوص الموسومة مؤقتة غير مدققة وليست الطبعات المطبوعة المرشحة.",
+            text: "يا شيخ، هذه مقاطع وجدتها في كتبك كما في مصادرها الرقمية، بلا شرح من عندي وبلا فتوى. النصوص الموسومة مؤقتة غير مدققة وليست الطبعات المطبوعة المرشحة.",
             passages: trusted, hostilePassages: hostile))
         if speakAnswer, let first = trusted.first {
             voice.speak("\(first.bookTitle). \(first.locator). \(String(first.text.prefix(800)))")
