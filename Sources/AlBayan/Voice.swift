@@ -292,7 +292,13 @@ final class VoiceController: NSObject, ObservableObject, AVSpeechSynthesizerDele
     }
 
     func speakAndWait(_ text: String) async {
-        let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        // حارس إخراج قبل النطق: لا سب ولا لعن ولا طعن ولا سخرية
+        // من الصحابة رضي الله عنهم وأمهات المؤمنين والأنبياء
+        // عليهم السلام ورموز الدين بصوت شيخ أبداً، ولا تكرار
+        // لألفاظ سب معادية. الاقتباس الموثوق المعروض حرفي؛
+        // الحارس على ما يُنطق وحده.
+        let clean = SheikhGuard.sanitizeGenerated(text)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return }
         if liveTurnInProgress, !isLiveCall { return }
         if isListening { finishListeningTurn(nil) }

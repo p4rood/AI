@@ -9,10 +9,16 @@ public struct AlBayanView: View {
 
     public var body: some View {
         NavigationStack(path: $model.path) {
-            HomeView(model: model)
+            // أول فتح وكل تشغيل: واجهة الذكاء والمحادثة مباشرة،
+            // يراسله المستخدم فوراً بلا شاشة مكتبة أو إعداد أو
+            // نقرات زائدة. المكتبة والإعدادات أزرار جانبية فيها،
+            // والكيبورد والمرسل والصوت حاضرون، وحالة تحميل
+            // القرآن والكتب شريط صغير لا يحجب المحادثة.
+            ConversationView(model: model)
                 .navigationDestination(for: Route.self) { route in
                     switch route {
                     case .library: LibraryView(model: model)
+                    case .settings: SettingsView(model: model)
                     case .conversation: ConversationView(model: model)
                     case .web: ExternalWebView(model: model)
                     case .catalogBook(let id): CatalogBookView(model: model, bookID: id)
@@ -22,7 +28,7 @@ public struct AlBayanView: View {
                 }
         }
         .safeAreaInset(edge: .bottom) {
-            if model.path.last != .conversation { CommandBar(model: model) }
+            if !model.path.isEmpty { CommandBar(model: model) }
         }
         .environment(\.layoutDirection, .rightToLeft)
         .onChange(of: model.path) { _, _ in model.activeKeyboardID = nil }
@@ -155,16 +161,30 @@ private struct CommandBar: View {
     }
 }
 
-private struct HomeView: View {
+private struct SettingsView: View {
     @ObservedObject var model: AppModel
 
     var body: some View {
         List {
             Section("شيخ") {
-                Text("عقل خاص في الكود: محلل عربي وTF-IDF وحالة تطبيق وأفعال منظمة، بلا نموذج خارجي أو أوزان. فهمه الحر أضيق من نموذج لغوي؛ قوته الكتب والتحقق والتحكم، وليس نموذج فتوى.")
+                Text("مسلم سني سلفي، دينه وعقيدته من القرآن وكتبك المضافة فقط لا الويب، يدافع عن التوحيد والسنة والصحابة رضي الله عنهم وأمهات المؤمنين والأنبياء عليهم السلام ورموز الدين، ولا يسبهم ولا يطعن فيهم ولا يكرر ألفاظ السب المعادية أبداً.")
+                Text("عقل خاص في الكود: محلل عربي وTF-IDF وحالة تطبيق وأفعال منظمة، بلا نموذج خارجي أو أوزان. فهمه الحر أضيق من نموذج لغوي؛ قوته القرآن والكتب والتحقق والتحكم.")
                 Button("المحادثة والصوت") { Task { await model.perform(.openConversation) } }
                 Button("المكتبة") { Task { await model.perform(.openLibrary) } }
                 Button("الويب للوقائع والأشخاص") { Task { await model.perform(.openWeb) } }
+            }
+            Section("القرآن الكريم") {
+                Text(model.quran.statusText).font(.caption)
+                Text(Catalog.quranDisclosure).font(.caption)
+                if case .downloading = model.quran.state {
+                    ProgressView()
+                } else {
+                    Button(model.quran.isReady
+                           ? "أعد تنزيل القرآن والتحقق من بصمته"
+                           : "نزّل القرآن الآن") {
+                        Task { await model.quran.retry() }
+                    }
+                }
             }
             Section("الكتب المختارة") {
                 Text("التنزيل صريح أول مرة من OpenITI، ثم العمل دون اتصال. كل نص مرشح موسوم: نص رقمي مؤقت غير مدقق، ليس الطبعة المطبوعة المرشحة. العزو: OpenITI، الترخيص CC BY-NC-SA 4.0.")
@@ -184,20 +204,21 @@ private struct HomeView: View {
                 }
             }
             Section("حدود صريحة") {
-                Text(Catalog.quranBlocker).font(.caption)
+                Text(Catalog.quranDisclosure).font(.caption)
                 Text("المكالمة الحية بلا لمس بعد بدئها: استماع، فبحث في الكتب، فنطق، فعودة للاستماع. الميكروفون مغلق أثناء كلام الجهاز حتى لا يقاطع نفسه، فالمقاطعة حينها بزر.")
                     .font(.caption)
-                Text("الويب معزول للوقائع والأشخاص والقوانين بمصادر وروابط وتاريخ، لا يدخل المكتبة ولا يُقتبس دليلاً؛ الدين والحلال والحرام من كتبك وحدها.")
+                Text("الويب معزول للوقائع والأشخاص والقوانين بمصادر وروابط وتاريخ، لا يدخل المكتبة ولا يُقتبس دليلاً؛ الدين والحلال والحرام من القرآن وكتبك المضافة وحدها.")
                     .font(.caption)
                 Text("التحكم داخل التطبيق فقط بأفعال معلنة، لا بنظام iPad.")
                     .font(.caption)
             }
             if let message = model.store.message { Section { Text(message) } }
         }
-        .navigationTitle("شيخ")
+        .navigationTitle("الإعدادات")
     }
 
     private func state(_ book: CatalogBook) -> String {
+        if book.id == "quran-tanzil" { return model.quran.statusText }
         if let reason = book.blockedReason { return reason }
         if let status = model.store.status[book.id] { return status }
         if let info = model.store.installed[book.id] {
@@ -212,13 +233,25 @@ private struct LibraryView: View {
 
     var body: some View {
         List {
-            Section("الكتب المختارة — نصوص رقمية مؤقتة غير مدققة") {
+            Section("القرآن أولاً، ثم الكتب المختارة — نصوصها الرقمية مؤقتة غير مدققة") {
                 ForEach(Catalog.books) { book in
                     VStack(alignment: .leading, spacing: 6) {
                         Button(book.title) { Task { await model.perform(.openCatalogBook(book.id)) } }
-                        Text(book.isBlocked ? book.author : "\(book.author) — OpenITI، CC BY-NC-SA 4.0، ليست الطبعة المطبوعة المرشحة.")
+                        Text(book.id == "quran-tanzil" || book.isBlocked
+                             ? book.author
+                             : "\(book.author) — OpenITI، CC BY-NC-SA 4.0، ليست الطبعة المطبوعة المرشحة.")
                             .font(.caption).foregroundStyle(.secondary)
-                        if let reason = book.blockedReason {
+                        if book.id == "quran-tanzil" {
+                            Text(model.quran.statusText)
+                                .font(.caption).foregroundStyle(.secondary)
+                            if case .downloading = model.quran.state {
+                                ProgressView()
+                            } else if !model.quran.isReady {
+                                Button("نزّل القرآن الآن") {
+                                    Task { await model.quran.retry() }
+                                }
+                            }
+                        } else if let reason = book.blockedReason {
                             Text(reason).font(.caption).foregroundStyle(.red)
                         } else if model.store.busy.contains(book.id) {
                             ProgressView()
@@ -281,11 +314,27 @@ private struct CatalogBookView: View {
             if let book {
                 Section {
                     Text(book.author)
-                    if !book.isBlocked {
+                    if book.id == "quran-tanzil" {
+                        Text(model.quran.statusText).font(.caption)
+                        Text(Catalog.quranDisclosure).font(.caption)
+                        if case .downloading = model.quran.state {
+                            ProgressView()
+                        } else {
+                            Button(model.quran.isReady
+                                   ? "أعد تنزيل القرآن والتحقق من بصمته"
+                                   : "نزّل القرآن الآن") {
+                                Task { await model.quran.retry() }
+                            }
+                        }
+                        Text("اسأل شيخ في المحادثة: «هات آية عن الصبر» أو «سورة البقرة آية 255»، فيعرضها حرفياً بسورة ورقم.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    } else if !book.isBlocked {
                         Text("نص رقمي مؤقت غير مدقق من OpenITI، CC BY-NC-SA 4.0. ليس الطبعة المطبوعة المرشحة، وصفحاته صفحات المصدر الرقمي.")
                             .font(.caption).foregroundStyle(.orange)
                     }
-                    if let reason = book.blockedReason {
+                    if book.id == "quran-tanzil" {
+                        EmptyView()
+                    } else if let reason = book.blockedReason {
                         Text(reason).foregroundStyle(.red)
                     } else if model.store.installed[book.id] == nil {
                         if model.store.busy.contains(book.id) { ProgressView() }
@@ -388,7 +437,10 @@ private struct PassageView: View {
             VStack(alignment: .leading, spacing: 14) {
                 Text("\(passage.bookTitle) — \(passage.locator)").font(.headline)
                 if !passage.heading.isEmpty { Text(passage.heading).font(.subheadline) }
-                if passage.provisional {
+                if passage.bookID == "quran-tanzil" {
+                    Text(QuranStore.attribution)
+                        .font(.caption).foregroundStyle(.secondary)
+                } else if passage.provisional {
                     Text("نص رقمي مؤقت غير مدقق، ليس الطبعة المطبوعة المرشحة. OpenITI، CC BY-NC-SA 4.0.")
                         .font(.caption).foregroundStyle(.orange)
                 }
@@ -396,13 +448,24 @@ private struct PassageView: View {
                     Text("من خانة الكتب المعادية: لا يُعتمد دليلاً، للفحص والرد من المعتمدة فقط.")
                         .font(.headline).foregroundStyle(.red)
                 }
-                Text(passage.text).textSelection(.enabled)
+                // المعادي يوصف محايداً إن حمل إساءة إلى محمي،
+                // فلا يتكرر لفظ سبّه عرضاً ولا نطقاً.
+                Text(passage.category == .hostile
+                     ? SheikhGuard.sanitizeHostileDisplay(passage.text)
+                     : passage.text)
+                    .textSelection(.enabled)
                 HStack {
-                    Button("استمع") { model.voice.speak(passage.text) }
+                    Button("استمع") {
+                        model.voice.speak(passage.category == .hostile
+                            ? SheikhGuard.sanitizeHostileDisplay(passage.text)
+                            : passage.text)
+                    }
                     Button("أوقف الصوت") { model.voice.stopSpeaking() }
                     Button("رجوع") { Task { await model.perform(.back) } }
-                    Button("احذف هذه الصفحة من نسختي", role: .destructive) {
-                        model.pendingPassageHide = passage
+                    if passage.bookID != "quran-tanzil" {
+                        Button("احذف هذه الصفحة من نسختي", role: .destructive) {
+                            model.pendingPassageHide = passage
+                        }
                     }
                 }
                 .buttonStyle(.bordered)
@@ -459,6 +522,7 @@ private struct ConversationView: View {
                 .padding(.horizontal, 12)
                 .padding(.top, 8)
             }
+            loadingBanner
             callPanel
             callButtons
             SheikhTextField(model: model, placeholder: "اسأل شيخ من كتبك أو أمره…",
@@ -483,6 +547,11 @@ private struct ConversationView: View {
                 } label: {
                     Label("الويب", systemImage: "globe")
                 }
+                Button {
+                    Task { await model.perform(.openSettings) }
+                } label: {
+                    Label("الإعدادات", systemImage: "gearshape")
+                }
             }
             ToolbarItem(placement: .navigationBarTrailing) {
                 if model.voice.isLiveCall {
@@ -500,6 +569,45 @@ private struct ConversationView: View {
                     .disabled(model.voice.state == .thinking || model.voice.isListening)
                 }
             }
+        }
+    }
+
+    /// حالة تحميل القرآن والكتب شريط صغير فوق المرسِل: لا يحجب
+    /// المحادثة ولا الكيبورد ولا الصوت، والفشل بخطأ وزر إعادة.
+    @ViewBuilder
+    private var loadingBanner: some View {
+        let busyBooks = Catalog.books.filter {
+            model.store.busy.contains($0.id)
+        }
+        if !model.quran.isReady || !busyBooks.isEmpty {
+            HStack(spacing: 8) {
+                if case .downloading = model.quran.state {
+                    ProgressView()
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    if !model.quran.isReady {
+                        Text(model.quran.statusText)
+                    }
+                    ForEach(busyBooks) { book in
+                        Text(model.store.status[book.id]
+                             ?? "ينزّل \(book.title)…")
+                    }
+                }
+                .font(.caption)
+                Spacer(minLength: 0)
+                if case .failed = model.quran.state {
+                    Button("أعد تنزيل القرآن") {
+                        Task { await model.quran.retry() }
+                    }
+                    .font(.caption.bold())
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .background(Color(white: 0.94),
+                        in: RoundedRectangle(cornerRadius: 14))
+            .padding(.horizontal, 12)
+            .padding(.top, 6)
         }
     }
 
@@ -642,7 +750,10 @@ private struct ConversationView: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text("\(passage.bookTitle) — \(passage.locator)")
                     .font(.caption.bold()).foregroundStyle(.secondary)
-                if passage.provisional {
+                if passage.bookID == "quran-tanzil" {
+                    Text("Tanzil العثماني 1.1 — tanzil.net — CC BY 3.0")
+                        .font(.caption2).foregroundStyle(.secondary)
+                } else if passage.provisional {
                     Text("نص رقمي مؤقت غير مدقق").font(.caption2).foregroundStyle(.orange)
                 }
                 Text(passage.text).foregroundStyle(.black)

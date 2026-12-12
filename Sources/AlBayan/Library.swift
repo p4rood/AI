@@ -185,7 +185,9 @@ final class LibraryStore: ObservableObject {
     // MARK: تنزيل وفهرسة كتاب مرشح
 
     func install(_ book: CatalogBook) async {
-        guard !book.isBlocked, !busy.contains(book.id) else { return }
+        // القرآن له مخزنه الموثق بالبصمة، لا محلل كتب OpenITI.
+        guard book.id != "quran-tanzil",
+              !book.isBlocked, !busy.contains(book.id) else { return }
         busy.insert(book.id)
         defer { busy.remove(book.id) }
         let directory = Self.booksDirectory.appendingPathComponent(book.id, isDirectory: true)
@@ -241,12 +243,14 @@ final class LibraryStore: ObservableObject {
     }
 
     func installAllAvailable() async {
-        for book in Catalog.books where !book.isBlocked && installed[book.id] == nil {
+        for book in Catalog.books where book.id != "quran-tanzil"
+            && !book.isBlocked && installed[book.id] == nil {
             await install(book)
         }
     }
 
     func removeCatalog(_ book: CatalogBook) {
+        guard book.id != "quran-tanzil" else { return }
         try? FileManager.default.removeItem(
             at: Self.booksDirectory.appendingPathComponent(book.id, isDirectory: true))
         installed[book.id] = nil
@@ -355,7 +359,20 @@ final class LibraryStore: ObservableObject {
         var scored: [(Double, DisplayPassage)] = []
 
         if category == .trusted {
-            for book in Catalog.books where installed[book.id] != nil {
+            // القرآن مصدر الدين الأول مع الكتب: آياته الحرفية
+            // بسورة ورقم تتقدم مقاطع الكتب في كل بحث موثوق.
+            onBook?("القرآن الكريم — Tanzil العثماني 1.1")
+            await QuranStore.shared.ensureLoaded()
+            let verses = QuranStore.shared.search(query)
+            if !verses.isEmpty {
+                // درجة أعلى من أي مقطع كتاب، وترتيب الآيات بينها
+                // كما رتبها بحث القرآن.
+                scored.append(contentsOf: verses.enumerated().map {
+                    (10_000.0 - Double($0.offset), $0.element)
+                })
+            }
+            for book in Catalog.books where book.id != "quran-tanzil"
+                && installed[book.id] != nil {
                 searchStatus = "يبحث في \(book.title)…"
                 onBook?(book.title)
                 let found = await Task.detached(priority: .userInitiated) {

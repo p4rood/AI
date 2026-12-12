@@ -208,7 +208,7 @@ enum PrivateBrain {
     /// قالب درس استخراجي صارم: النص من الكتاب، والأسئلة من القالب.
     static func lessonText(topic: String, passage: DisplayPassage) -> String {
         """
-        درس استخراجي في «\(topic)» من كتبك فقط.
+        درس استخراجي في «\(topic)» من القرآن وكتبك فقط.
         أولاً اقرأ النص أدناه كما هو (\(passage.bookTitle) — \(passage.locator)).
         ثم أجب لنفسك: ما الحكم أو الخبر في النص؟ ما لفظ الدليل؟ وما الذي لم يقله النص فلا نزيده عليه؟
         قل «اختبرني في \(topic)» للاختبار، أو «درس آخر» بموضوع جديد.
@@ -441,6 +441,8 @@ struct SheikhMemory: Codable {
         if entities.count > 24 { entities.removeFirst(entities.count - 24) }
     }
     mutating func recordAssistant(_ text: String) {
+        // الحارس قبل الحفظ أيضاً، فلا يعود لفظ معادٍ من الذاكرة.
+        let text = SheikhGuard.sanitizeGenerated(text)
         turns.append("شيخ: " + String(text.prefix(300)))
         if turns.count > 40 { turns.removeFirst(turns.count - 40) }
         lastAnswer = String(text.prefix(600))
@@ -819,7 +821,9 @@ enum SheikhMind {
         let groups = PrivateBrain.queryGroups(tokens)
         var scored: [RankedEvidence] = []
         for passage in passages {
-            let haystack = LibraryStore.normalized(
+            // تجريد بحثي ينزع حركات القرآن أيضاً، فتطابق الآية
+            // كلمات السؤال؛ المعروض حرفي لا يمس.
+            let haystack = QuranText.searchNormalized(
                 passage.heading + " " + passage.text)
             var matched: [String] = []
             for (index, group) in groups.enumerated()
@@ -833,6 +837,11 @@ enum SheikhMind {
                                          matched: matched))
         }
         scored.sort {
+            // القرآن مصدر الدين الأول: آياته تتقدم الكتب، وبينها
+            // وبين الكتب ترتيب التغطية نفسه.
+            let firstQuran = $0.passage.bookID == "quran-tanzil"
+            let secondQuran = $1.passage.bookID == "quran-tanzil"
+            if firstQuran != secondQuran { return firstQuran }
             if $0.coverage != $1.coverage { return $0.coverage > $1.coverage }
             return $0.matched.count > $1.matched.count
         }
@@ -843,7 +852,7 @@ enum SheikhMind {
         var seenPrefixes: Set<String> = []
         var tokenSets: [Set<String>] = []
         for item in scored {
-            let normalizedText = LibraryStore.normalized(item.passage.text)
+            let normalizedText = QuranText.searchNormalized(item.passage.text)
             let prefix = String(normalizedText.prefix(140))
             let set = Set(SheikhDialogue.words(normalizedText)
                 .filter { $0.count > 2 })
@@ -923,7 +932,7 @@ enum SheikhMind {
         if exception {
             lines.append("واستثنيت أو ضيّقت بـ«بس/لكن/إلا»، فانتبه: النص العام لا يلغي استثناءك ولا يثبته؛ الحكم في حالك المستثناة يحتاج نصاً يذكرها بلفظها، فإن لم تجده في المرفق قل لي فأبحث بكلمات الاستثناء نفسها.")
         }
-        lines.append("يا شيخ، رتبت أدلة كتبك وأزلت المكرر، وثقة أقوى مقطع \(top.confidence) (غطى \(top.matched.count) من كلمات سؤالك: \(top.matched.joined(separator: "، "))). ما يثبته كل مقطع هو نصه الحرفي المرفق بمرجعه، بلا شرح ديني من عندي وبلا فتوى:")
+        lines.append("يا شيخ، رتبت الأدلة من القرآن أولاً ثم كتبك وأزلت المكرر، وثقة أقوى مقطع \(top.confidence) (غطى \(top.matched.count) من كلمات سؤالك: \(top.matched.joined(separator: "، "))). ما يثبته كل مقطع هو نصه الحرفي المرفق بمرجعه، بلا شرح ديني من عندي وبلا فتوى:")
         var counts: [String: Int] = [:]
         var order: [String] = []
         for item in ranked {
@@ -986,7 +995,7 @@ enum SheikhMind {
         }
         let variants = [
             "نتناقش في «\(topic)» يا شيخ.\(prior) شنو موقفك أنت أولاً وشنو أقوى سبب عندك؟ وبعدها أسألك عن أضعف نقطة في موقفك حتى نختبره، لا حتى أجاملك.",
-            "نكمل في «\(topic)»: شنو المثال الواقعي اللي ببالك؟ المثال يكشف الفكرة أكثر من الكلام العام. وإذا دخلنا في حكم ديني فالدليل من كتبك، وإذا واقعة فمن الويب بمصادر.",
+            "نكمل في «\(topic)»: شنو المثال الواقعي اللي ببالك؟ المثال يكشف الفكرة أكثر من الكلام العام. وإذا دخلنا في حكم ديني فالدليل من القرآن وكتبك، وإذا واقعة فمن الويب بمصادر.",
             "طيب يا شيخ، شنو الذي لو ثبت غيّر رأيك في «\(topic)»؟ وشنو الذي لا يتغير عندك مهما صار؟ من هنا نعرف أصل الخلاف أو الاتفاق.",
             "خلينا نفكك «\(topic)» لأجزاء: شنو تعريفك له، وشنو دليلك، وشنو نتيجته العملية عليك؟ ابدأ بالتعريف.",
         ]
@@ -1028,7 +1037,7 @@ enum SheikhMind {
             task = "مستواك \(level): استخرج من النص وحده: القائل أو الراوي إن ذُكر، والحكم الذي يثبته، وحدّاً لا يتجاوزه النص، بلا زيادة من عندك."
         }
         return """
-        درس تكيفي في «\(topic)» من كتبك فقط (\(passage.bookTitle) — \(passage.locator)).
+        درس تكيفي في «\(topic)» من القرآن وكتبك فقط (\(passage.bookTitle) — \(passage.locator)).
         \(task)
         قل «اختبرني في \(topic)» فأختبرك من هذا النص وأرفع مستواك أو أنزله بحسب جوابك، أو «اشرح أكثر» لمقطع آخر.
         """

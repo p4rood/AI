@@ -3,6 +3,7 @@ import Foundation
 
 enum Route: Hashable {
     case library
+    case settings
     case conversation
     case web
     case catalogBook(String)
@@ -15,6 +16,7 @@ enum Route: Hashable {
 enum AppAction {
     case home
     case openLibrary
+    case openSettings
     case openConversation
     case openWeb
     case openCatalogBook(String)
@@ -84,11 +86,46 @@ struct ChatMessage: Identifiable {
     var passages: [DisplayPassage] = []
     var hostilePassages: [DisplayPassage] = []
     var externalRecords: [ExternalRecord] = []
+
+    /// حارس إخراج قبل العرض: كلام شيخ المولّد يُنقّى من أي سب
+    /// أو لعن أو طعن أو سخرية من الصحابة رضي الله عنهم وأمهات
+    /// المؤمنين والأنبياء عليهم السلام ورموز الدين، والمعادي
+    /// والخارجي يوصفان محايداً بلا تكرار لفظ السب. اقتباس
+    /// القرآن والكتب المعتمدة حرفي لا يُمس. كلام المستخدم كما هو.
+    init(isUser: Bool, text: String,
+         passages: [DisplayPassage] = [],
+         hostilePassages: [DisplayPassage] = [],
+         externalRecords: [ExternalRecord] = []) {
+        self.isUser = isUser
+        self.text = isUser ? text : SheikhGuard.sanitizeGenerated(text)
+        self.passages = passages
+        self.hostilePassages = hostilePassages.map { passage in
+            DisplayPassage(
+                id: passage.id, bookID: passage.bookID,
+                bookTitle: passage.bookTitle, locator: passage.locator,
+                heading: passage.heading,
+                text: SheikhGuard.sanitizeHostileDisplay(passage.text),
+                category: passage.category,
+                provisional: passage.provisional)
+        }
+        self.externalRecords = externalRecords.map { record in
+            ExternalRecord(
+                id: record.id, query: record.query,
+                title: SheikhGuard.sanitizeHostileDisplay(record.title),
+                snippet: SheikhGuard.sanitizeHostileDisplay(record.snippet),
+                urlString: record.urlString,
+                sourceLabel: record.sourceLabel,
+                fetchedAt: record.fetchedAt,
+                publishedDate: record.publishedDate,
+                extracted: record.extracted)
+        }
+    }
 }
 
 @MainActor
 final class AppModel: ObservableObject {
     let store = LibraryStore()
+    let quran = QuranStore.shared
     let voice = VoiceController()
     let external = ExternalStore()
     @Published var path: [Route] = []
@@ -155,8 +192,10 @@ final class AppModel: ObservableObject {
     }
     var currentScreenID: String {
         switch path.last {
-        case nil: return "screen:home"
+        // الجذر هو المحادثة نفسها من أول فتح، لا شاشة رئيسية قبلها.
+        case nil: return "screen:conversation"
         case .library?: return "screen:library"
+        case .settings?: return "screen:settings"
         case .conversation?: return "screen:conversation"
         case .web?: return "screen:web"
         case .catalogBook(let id)?: return "screen:book:\(id)"
@@ -168,6 +207,7 @@ final class AppModel: ObservableObject {
         var elements = [
             ActionElement(id: "action:home", label: "الرئيسية"),
             ActionElement(id: "action:library", label: "المكتبة"),
+            ActionElement(id: "action:settings", label: "الإعدادات"),
             ActionElement(id: "action:conversation", label: "المحادثة"),
             ActionElement(id: "action:web", label: "الويب للوقائع"),
             ActionElement(id: "action:back", label: "رجوع"),
@@ -214,11 +254,17 @@ final class AppModel: ObservableObject {
             .store(in: &cancellables)
         external.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
+        quran.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
         voice.onTranscript = { [weak self] text in
             await self?.handle(text, speakAnswer: true)
         }
         messages = [ChatMessage(isUser: false, text:
-            "حياك الله يا شيخ. أنا شيخ، عقل خاص في الكود: محلل عربي وبحث TF-IDF وحالة تطبيق، لا نموذج خارجي ولا أوزان. فهمي الحر أضيق من نموذج لغوي، ولست نموذج فتوى. أبحث في الكتب المثبتة فقط للدين وأعرض مقاطعها بمراجعها، وأبحث في الويب المعزول للوقائع والأشخاص والقوانين بمصادر ظاهرة دون أن يكون دليلاً دينياً، وأنفذ أوامر داخل التطبيق مثل: افتح المكتبة، افتح البخاري، افتح مسلم صفحة 10، ارجع، أوقف الصوت.")]
+            "السلام عليكم يا شيخ، حياك الله. أنا شيخ: مسلم سني سلفي، ديني وعقيدتي من القرآن وكتبك المضافة فقط لا من الويب، أدافع عن التوحيد والسنة والصحابة رضي الله عنهم وأمهات المؤمنين والأنبياء عليهم السلام ورموز الدين، ولا أسبهم ولا أطعن فيهم أبداً. اسألني فوراً هنا؛ المكتبة والإعدادات زران جانبيان. القرآن عندي نص Tanzil العثماني 1.1 من tanzil.net، CC BY 3.0، يُنزَّل تلقائياً الآن إن لم يكن محفوظاً ولا يحجب كلامنا، وهو ليس ملف مجمع الملك فهد 3.0 ولا خطه. أنا عقل خاص في الكود بلا نموذج خارجي، فهمي الحر أضيق من نموذج لغوي، والدين والحلال والحرام من القرآن وكتبك وحدها باقتباس ومرجع، وإن غاب النص قلت: لم أجده في مكتبتك.")]
+        // تنزيل القرآن تلقائياً عند أول تشغيل في الخلفية؛
+        // المحادثة والكيبورد والصوت حاضرون فوراً ولا ينتظرونه.
+        let quranStore = quran
+        Task { await quranStore.ensureLoaded() }
     }
 
     func perform(_ action: AppAction) async {
@@ -226,6 +272,7 @@ final class AppModel: ObservableObject {
         switch action {
         case .home: activity = .executing("أنفذ: أفتح الرئيسية…")
         case .openLibrary: activity = .executing("أنفذ: أفتح المكتبة…")
+        case .openSettings: activity = .executing("أنفذ: أفتح الإعدادات…")
         case .openConversation: activity = .executing("أنفذ: أفتح المحادثة…")
         case .openWeb: activity = .executing("أنفذ: أفتح الويب للوقائع…")
         case .openCatalogBook(_), .openLegacyBook(_):
@@ -244,9 +291,11 @@ final class AppModel: ObservableObject {
             }
         }
         switch action {
-        case .home: path = []
+        // المحادثة هي الجذر: الرجوع إليها يفرغ المسار، فلا
+        // شاشة مكتبة أو إعداد أو نقرات زائدة قبل مراسلته.
+        case .home, .openConversation: path = []
         case .openLibrary: if path.last != .library { path.append(.library) }
-        case .openConversation: if path.last != .conversation { path.append(.conversation) }
+        case .openSettings: if path.last != .settings { path.append(.settings) }
         case .openWeb: if path.last != .web { path.append(.web) }
         case .openCatalogBook(let id): path.append(.catalogBook(id))
         case .openLegacyBook(let id): path.append(.legacyBook(id))
@@ -323,6 +372,31 @@ final class AppModel: ObservableObject {
             return
         }
 
+        // هوية وحارس: طلب سب أو لعن أو طعن أو سخرية من الصحابة
+        // رضي الله عنهم أو أمهات المؤمنين أو الأنبياء عليهم
+        // السلام أو رموز الدين يُرفض صراحة ولا يُنفذ، وكلام فيه
+        // إساءة إليهم يوصف محايداً بلا تكرار لفظه ثم يُرد عليه
+        // من القرآن والكتب. سؤال الحكم، والادعاء المنقول،
+        // ومقارنة المعتقدات مساراتها قائمة وترد بالدليل.
+        let rulingQuestion = ["حكم", "يجوز", "هل", "لماذا", "ليش"]
+            .contains { value.contains($0) }
+        let reportedClaim = ["يقول", "يدعي", "يزعم", "شبهه",
+                             "يعتقد", "معتقد"]
+            .contains { value.contains($0) }
+        if !rulingQuestion, !reportedClaim,
+           SheikhGuard.isInsultRequest(normalized: value)
+            || SheikhGuard.isHostileInsult(text) {
+            let requested = SheikhGuard.isInsultRequest(normalized: value)
+            await replyDialogue(
+                requested
+                    ? "لا يا شيخ، لا أقبل هذا الطلب ولا أنفذه: لا أسب الصحابة رضي الله عنهم ولا أمهات المؤمنين ولا الأنبياء عليهم السلام ولا رموز الدين، ولا ألعنهم ولا أطعن فيهم ولا أسخر منهم أبداً. ديني من القرآن وكتبك، وأدافع عنهم بالدليل:"
+                    : "يا شيخ، هذا كلام فيه إساءة إلى الصحابة رضي الله عنهم أو أمهات المؤمنين أو الأنبياء عليهم السلام أو رموز الدين؛ وصفته ولم أكرر لفظه، وأرده بالدليل من القرآن وكتبك:",
+                speakAnswer: speakAnswer)
+            await answer(SheikhGuard.defenseQuery(normalized: value),
+                         speakAnswer: speakAnswer)
+            return
+        }
+
         // تفضيل صريح يُحفظ ويُطبق، لا يُبحث عنه في الكتب.
         if let preference = SheikhMind.preferenceIntent(normalized: value),
            SheikhDialogue.words(value).count <= 9,
@@ -379,8 +453,8 @@ final class AppModel: ObservableObject {
             return
         }
 
-        // نص آية مباشرة: القرآن غير مدمج بعد، فلا آية مخترعة
-        // ولا من الويب؛ يبحث في الكتب المحملة عما يتصل بالموضوع.
+        // نص آية مباشرة: من Tanzil العثماني 1.1 المحفوظ حرفياً،
+        // بسورة ورقم، لا آية مخترعة ولا من الويب.
         if SheikhUniversal.isQuranVerseRequest(normalized: value) {
             await answerQuranRequest(text, speakAnswer: speakAnswer)
             return
@@ -414,7 +488,7 @@ final class AppModel: ObservableObject {
         }
 
         // ادعاء منقول «فلان يقول كذا»: النسبة من الويب، والرد
-        // الديني من الكتب وحدها، بلا تشهير ولا دين من الويب.
+        // الديني من القرآن والكتب وحدها، بلا تشهير ولا دين من الويب.
         if let claim = SheikhUniversal.parseClaim(
             normalized: value, original: text) {
             await answerClaim(claim, speakAnswer: speakAnswer)
@@ -574,6 +648,9 @@ final class AppModel: ObservableObject {
         if value.contains("افتح المكتبه") || value == "المكتبه" {
             await perform(.openLibrary); return
         }
+        if value.contains("الاعدادات") || value.contains("افتح الاعداد") {
+            await perform(.openSettings); return
+        }
         if value.contains("افتح المحادثه") || value.contains("كلمني") {
             await perform(.openConversation); return
         }
@@ -598,6 +675,10 @@ final class AppModel: ObservableObject {
             candidate.aliases.contains { value.contains(LibraryStore.normalized($0)) }
         }) {
             if value.contains("احذف") {
+                if book.id == "quran-tanzil" {
+                    note("القرآن مصدر دينك الأول يا شيخ، لا أحذفه من هنا. إن شككت في نسخته ففي الإعدادات زر إعادة تنزيل نص Tanzil العثماني 1.1 والتحقق من بصمته.")
+                    return
+                }
                 await perform(.requestDelete(DeleteRequest(
                     id: "catalog-\(book.id)", title: book.title,
                     catalogID: book.id, legacyID: nil)))
@@ -676,7 +757,7 @@ final class AppModel: ObservableObject {
     private func startDiscussion(topic: String?, speakAnswer: Bool) async {
         guard let topic, !topic.isEmpty else {
             await replyDialogue(
-                "تمام يا شيخ، نتناقش. اختر الموضوع: دين من كتبك، لو واقعة وشخص وقانون من الويب بمصادر، لو موضوع عام برأيك؟ قل الموضوع وأبدأ وياك، واسألني «هات الدليل» متى ما تريد النص.",
+                "تمام يا شيخ، نتناقش. اختر الموضوع: دين من القرآن وكتبك، لو واقعة وشخص وقانون من الويب بمصادر، لو موضوع عام برأيك؟ قل الموضوع وأبدأ وياك، واسألني «هات الدليل» متى ما تريد النص.",
                 speakAnswer: speakAnswer)
             return
         }
@@ -722,11 +803,11 @@ final class AppModel: ObservableObject {
                 speakAnswer: speakAnswer)
         case .identity:
             await replyDialogue(
-                SheikhUniversal.identityLine + " عقل خاص مكتوب في كود هذا التطبيق، محلل عربي وبحث في كتبك وحالة تطبيق وقواعد حوار، لا نموذج لغوي خارجي ولا أوزان جاهزة. حلالي وحرامي من الكتب التي عندك فقط بنصها ومرجعها، والوقائع والأشخاص والقوانين أبحث عنها وأقرأ مصادرها في الويب المعزول. حواري الحر أضيق من نموذج لغوي، فلا أدّعي ما لا أملك.",
+                SheikhUniversal.identityLine + " عقل خاص مكتوب في كود هذا التطبيق، محلل عربي وبحث في كتبك وحالة تطبيق وقواعد حوار، لا نموذج لغوي خارجي ولا أوزان جاهزة. حلالي وحرامي من القرآن وكتبك المضافة فقط بنصها ومرجعها لا من الويب، والوقائع والأشخاص والقوانين أبحث عنها وأقرأ مصادرها في الويب المعزول. حواري الحر أضيق من نموذج لغوي، فلا أدّعي ما لا أملك.",
                 speakAnswer: speakAnswer)
         case .capabilities:
             await replyDialogue(
-                "أقدر يا شيخ: أرد التحية وأتحاور وأتذكر آخر موضوع ومتابعاته، أبحث في كتبك وأعرض النص بمرجعه وأقول «لم أجده في مكتبتك» إن غاب، أعلّمك درساً وأختبرك من النص، أبحث تلقائياً في الويب وأقرأ أهم المصادر لأي واقعة أو سياسة أو تاريخ أو شخص أو قانون بلا ويكيبيديا وأقارن مصادري، أفحص ادعاء «فلان يقول كذا عن الدين» فأفصل ثبوت نسبته من الويب عن الرد من كتبك وحدها، أبحث خلف الكواليس بعدة استعلامات وأقرأ الصفحات وأتتبع روابطها المرتبطة بحدود بلا نافذة تشاهدها، أعرف زماننا من ساعة جهازك وحكامنا ونظامنا من بحث الآن بمصادر وتواريخ لا ذاكرة قديمة، أبحث عن مقطع YouTube من نتائج الويب العامة أو رابطك وأفتح مشغله الرسمي ظاهراً داخل التطبيق بعنوانه ووصفه العام فقط بلا كشط صوت أو ترجمة ولا تنزيل، وأقارن معتقد غيرك من مصادره الظاهرة ثم أرد من كتبك وحدها وأقول من الصح بحسبها، ونص القرآن غير مضاف بعد فلن أخترع آية ولا آخذها من الويب، أحسب وأحوّل وحدات وألخص نصاً تلصقه استخراجياً، وأنفذ أوامر داخل التطبيق. أنا أقصى عقل خاص في الكود، لا نموذج لغوي مثلي تماماً، فلا أدّعي ذلك. جرّب: «من يحكم العراق الآن» أو «نظام العراق» أو «شغل مقطع» بعنوانه أو «ماذا يعتقد كذا وما الرد من كتبي».",
+                "أقدر يا شيخ: أرد التحية وأتحاور وأتذكر آخر موضوع ومتابعاته، أبحث في القرآن وكتبك وأعرض النص بمرجعه وأقول «لم أجده في مكتبتك» إن غاب، أعلّمك درساً وأختبرك من النص، أبحث تلقائياً في الويب وأقرأ أهم المصادر لأي واقعة أو سياسة أو تاريخ أو شخص أو قانون بلا ويكيبيديا وأقارن مصادري، أفحص ادعاء «فلان يقول كذا عن الدين» فأفصل ثبوت نسبته من الويب عن الرد من القرآن وكتبك وحدها، أبحث خلف الكواليس بعدة استعلامات وأقرأ الصفحات وأتتبع روابطها المرتبطة بحدود بلا نافذة تشاهدها، أعرف زماننا من ساعة جهازك وحكامنا ونظامنا من بحث الآن بمصادر وتواريخ لا ذاكرة قديمة، أبحث عن مقطع YouTube من نتائج الويب العامة أو رابطك وأفتح مشغله الرسمي ظاهراً داخل التطبيق بعنوانه ووصفه العام فقط بلا كشط صوت أو ترجمة ولا تنزيل، وأقارن معتقد غيرك من مصادره الظاهرة ثم أرد من القرآن وكتبك وحدها وأقول من الصح بحسبها، والقرآن عندي نص Tanzil العثماني 1.1 يُنزَّل تلقائياً ويُحفظ حرفياً وأجيب الآية بسورة ورقم، لا من الويب ولا اختراعاً، وليس ملف مجمع الملك فهد 3.0 ولا خطه، أحسب وأحوّل وحدات وألخص نصاً تلصقه استخراجياً، وأنفذ أوامر داخل التطبيق. أنا أقصى عقل خاص في الكود، لا نموذج لغوي مثلي تماماً، فلا أدّعي ذلك. جرّب: «من يحكم العراق الآن» أو «نظام العراق» أو «شغل مقطع» بعنوانه أو «ماذا يعتقد كذا وما الرد من كتبي».",
                 speakAnswer: speakAnswer)
         case .call:
             await replyDialogue("نعم يا شيخ، أنا أسمعك. تفضل، شنو عندك؟",
@@ -743,12 +824,12 @@ final class AppModel: ObservableObject {
         case .opinion(let topic):
             guard let topic, !topic.isEmpty else {
                 await replyDialogue(
-                    "رأيي في شنو يا شيخ؟ حدد الموضوع، وإن كان دينياً فالحكم من كتبك لا من رأيي.",
+                    "رأيي في شنو يا شيخ؟ حدد الموضوع، وإن كان دينياً فالحكم من القرآن وكتبك لا من رأيي.",
                     speakAnswer: speakAnswer)
                 return
             }
             if SheikhDialogue.isReligious(LibraryStore.normalized(topic)) {
-                note("رأيي ما ينفعك يا شيخ، الحكم من كتبك وحدها:")
+                note("رأيي ما ينفعك يا شيخ، الحكم من القرآن وكتبك وحدها:")
                 await answer(topic, speakAnswer: speakAnswer)
             } else {
                 discussionTopic = topic
@@ -770,7 +851,7 @@ final class AppModel: ObservableObject {
                                            memory: memory),
                 speakAnswer: speakAnswer)
         case .confession(let query):
-            note("يا شيخ، ما أجاملك في دينك ولا أميّع الحكم. هذا كلام كتبك بنصه، اقرأه وارجع:")
+            note("يا شيخ، ما أجاملك في دينك ولا أميّع الحكم. هذا كلام القرآن وكتبك بنصه، اقرأه وارجع:")
             await answer(query, speakAnswer: speakAnswer)
         case .ack:
             if let topic = discussionTopic {
@@ -929,41 +1010,92 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// طلب آية: نص القرآن غير مضاف بعد لسبب الحقوق/المصدر،
-    /// فلا آية مخترعة ولا منسوبة للقرآن من الويب. يبحث في
-    /// الكتب المحملة عما يتصل بالموضوع ويعرضه بنصه ومرجعه.
+    /// طلب آية: من نص Tanzil العثماني 1.1 المحفوظ حرفياً على
+    /// الجهاز بسورة ورقم، لا آية مخترعة ولا من الويب. سورة
+    /// وآية محددتان تُعرضان بعينهما، والموضوع يبحث في الآيات
+    /// أولاً ثم الكتب. إن فشل التنزيل ظهر الخطأ وزر الإعادة في
+    /// المحادثة والإعدادات، وبقيت الكتب تعمل.
     private func answerQuranRequest(_ original: String,
                                     speakAnswer: Bool) async {
         lastTopic = original
         lastTopicReligious = true
         isAnswering = true
         defer { isAnswering = false; activity = nil }
-        let found = await store.search(
-            original, category: .trusted,
-            onBook: { [weak self] title in
-                self?.activity = .searchingBook(title)
-            })
-        activity = .verifying
-        let ranked = SheikhMind.selfCheck(
-            SheikhMind.rank(found, query: original, cap: 4).ranked)
-        let passages = ranked.map { $0.passage }
+        activity = .searchingBook("القرآن الكريم — Tanzil العثماني 1.1")
+        await quran.ensureLoaded()
+
+        // سورة وآية محددتان: «سورة البقرة آية 255» أو «2:255».
+        var specific: DisplayPassage?
+        let numbers = Self.allNumbers(in: original)
+        if let surah = QuranStore.surahNumber(named: original),
+           let ayah = numbers.last {
+            specific = quran.verse(surah: surah, ayah: ayah)
+        } else if numbers.count >= 2,
+                  original.contains(":") || original.contains("：") {
+            specific = quran.verse(surah: numbers[0], ayah: numbers[1])
+        }
+
+        var passages: [DisplayPassage] = []
+        var lines: [String] = []
+        if let specific {
+            passages = [specific]
+            lines.append("يا شيخ، هذه الآية بنصها الحرفي من Tanzil العثماني 1.1، \(specific.locator). المصدر: tanzil.net، CC BY 3.0، وليس ملف مجمع الملك فهد 3.0 ولا خطه:")
+        } else {
+            let found = await store.search(
+                original, category: .trusted,
+                onBook: { [weak self] title in
+                    self?.activity = .searchingBook(title)
+                })
+            activity = .verifying
+            let ranked = SheikhMind.selfCheck(
+                SheikhMind.rank(found, query: original, cap: 5).ranked)
+            passages = ranked.map { $0.passage }
+            if quran.isReady {
+                lines.append(passages.isEmpty
+                    ? "يا شيخ، بحثت في القرآن (نص Tanzil العثماني 1.1) وكتبك فلم أجده في مكتبتك، فلن أخترع آية ولا آخذها من الويب. جرّب كلمات أقرب للفظ الآية أو حدد السورة ورقم الآية."
+                    : "يا شيخ، هذا من القرآن أولاً (نص Tanzil العثماني 1.1 حرفياً بسورة ورقم، tanzil.net، CC BY 3.0، ليس ملف مجمع الملك فهد 3.0 ولا خطه) ثم كتبك، بنصه الحرفي ومرجعه المرفقين:")
+            } else {
+                lines.append("يا شيخ، \(quran.statusText) زر «أعد تنزيل القرآن» ظاهر في المحادثة والإعدادات. لن أخترع آية ولا أنسب للقرآن كلاماً من الويب.")
+                lines.append(passages.isEmpty
+                    ? "وبحثت في كتبك المحملة عما يتصل بطلبك فلم أجده في مكتبتك."
+                    : "وهذا ما في كتبك المحملة مما يتصل بموضوعك، بنصه الحرفي ومرجعه المرفقين، وهو من الكتاب لا ادعاء أنه نص الآية:")
+            }
+        }
         lastResults = passages
-        var lines = ["يا شيخ، نص القرآن نفسه غير مضاف إلى مكتبتك بعد لسبب الحقوق والمصدر، فلن أخترع آية ولن أنسب للقرآن كلاماً من الويب. هذا حد صريح لا أتجاوزه."]
-        lines.append(passages.isEmpty
-            ? "وبحثت في كتبك المحملة عما يتصل بطلبك فلم أجده في مكتبتك. متى أضيف القرآن بمصدر مشروع وترخيص واضح صرت أجيب الآية بنصها وموضعها."
-            : "لكن هذا ما في كتبك المحملة مما يتصل بموضوعك، بنصه الحرفي ومرجعه المرفقين، وهو من الكتاب لا ادعاء أنه نص الآية:")
         memory.remember(topic: original,
                         sources: passages.map {
                             "\($0.bookTitle) — \($0.locator)" })
         saveMemory()
         messages.append(ChatMessage(
-            isUser: false, text: lines.joined(separator: "\n"),
+            isUser: false, text: lines.joined(separator: "
+"),
             passages: passages))
-        memory.recordAssistant(lines.joined(separator: "\n"))
+        memory.recordAssistant(lines.joined(separator: "
+"))
         saveMemory()
         if speakAnswer {
-            await voice.speakAndWait(String(lines.joined(separator: " ").prefix(700)))
+            if let first = passages.first {
+                await voice.speakAndWait(
+                    "\(first.bookTitle). \(first.locator). \(String(first.text.prefix(800)))")
+            } else {
+                await voice.speakAndWait(
+                    String(lines.joined(separator: " ").prefix(700)))
+            }
         }
+    }
+
+    /// كل الأعداد في النص بأرقام مغربية أو مشرقية، بترتيبها.
+    private static func allNumbers(in text: String) -> [Int] {
+        let converted = String(text.unicodeScalars.map { scalar -> Character in
+            switch scalar.value {
+            case 0x660...0x669: return Character(String(scalar.value - 0x660))
+            case 0x6F0...0x6F9: return Character(String(scalar.value - 0x6F0))
+            default: return Character(scalar)
+            }
+        })
+        return converted.components(
+            separatedBy: CharacterSet.decimalDigits.inverted)
+            .compactMap(Int.init)
     }
 
     /// YouTube بحدوده: بحث عبر نتائج الويب العامة مقيداً بنطاق
@@ -1027,7 +1159,7 @@ final class AppModel: ObservableObject {
         if request.comment {
             lines.append("وللتعليق الكامل على كلامه: الصق نصه أو ترجمته هنا أو أرفق ملفاً محلياً تملكه، فأعلق على النص نفسه وأرد من كتبك. بلا نص لا أحكم على كلام لم أسمعه، ولا أسمي شخصاً من صورة ولا أتعرف على الوجوه.")
             // إن حمل العنوان أو الوصف ادعاء دينياً ظاهراً، فالرد
-            // من الكتب وحدها على ذلك الظاهر، لا على المقطع كله.
+            // من القرآن والكتب وحدها على ذلك الظاهر، لا على المقطع كله.
             if let chosen,
                SheikhDialogue.isReligious(
                 LibraryStore.normalized(chosen.title + " " + chosen.snippet)) {
@@ -1041,8 +1173,8 @@ final class AppModel: ObservableObject {
                     SheikhMind.rank(found, query: chosen.title, cap: 3).ranked)
                 let passages = ranked.map { $0.passage }
                 lines.append(passages.isEmpty
-                    ? "وفي العنوان أو الوصف الظاهر ما يتصل بالدين، وبحثت في كتبك فلم أجده في مكتبتك، فلن أرد من الويب."
-                    : "وفي العنوان أو الوصف الظاهر ما يتصل بالدين، فهذا رد كتبك وحدها على الظاهر فقط، بنصه ومرجعه المرفقين:")
+                    ? "وفي العنوان أو الوصف الظاهر ما يتصل بالدين، وبحثت في القرآن وكتبك فلم أجده في مكتبتك، فلن أرد من الويب."
+                    : "وفي العنوان أو الوصف الظاهر ما يتصل بالدين، فهذا رد القرآن وكتبك وحدها على الظاهر فقط، بنصه ومرجعه المرفقين:")
                 memory.remember(topic: lastTopic ?? "مقطع YouTube",
                                 sources: records.map {
                                     "\($0.title) — \($0.urlString)" })
@@ -1115,15 +1247,15 @@ final class AppModel: ObservableObject {
             lines.append("تعذّر في البحث: \(outcome.failures.joined(separator: "؛ ")).")
         }
         if passages.isEmpty {
-            lines.append("ثانياً — الرد من كتبك: لم أجده في مكتبتك، فلن أخترع نقداً دينياً من الويب ولا من عندي، ولن أقول من الصح بلا دليل من كتبك. جرّب كلمات أقرب للفظ الكتب في موضوع المعتقد.")
+            lines.append("ثانياً — الرد من القرآن وكتبك: لم أجده في مكتبتك، فلن أخترع نقداً دينياً من الويب ولا من عندي، ولن أقول من الصح بلا دليل من القرآن وكتبك. جرّب كلمات أقرب للفظ النصوص في موضوع المعتقد.")
         } else {
-            lines.append("ثانياً — النقد والحكم والرد من كتبك المضافة وحدها، ثقة أقوى مقطع \(ranked.first?.confidence ?? "")، والنصوص المرفقة حرفية بمراجعها وهي الحكم لا كلامي ولا كلام الويب:")
+            lines.append("ثانياً — النقد والحكم والرد من القرآن وكتبك المضافة وحدها، ثقة أقوى مقطع \(ranked.first?.confidence ?? "")، والنصوص المرفقة حرفية بمراجعها وهي الحكم لا كلامي ولا كلام الويب:")
             for passage in passages {
                 lines.append("• \(passage.bookTitle) — \(passage.locator)")
             }
-            lines.append("ثالثاً — من الصح؟ بحسب كتبك المضافة: الحق ما دل عليه لفظ نصوصها المرفقة، فما خالفها من المعتقد المعروض مردود بها، وما لم تمسّه النصوص لا أحمّلها إياه. اقرأ النص وقارنه بنفسك يا شيخ، وقل «هات الدليل» لأعيد أقواها أو «درس» أعلّمك منه.")
+            lines.append("ثالثاً — من الصح؟ بحسب القرآن وكتبك المضافة: الحق ما دل عليه لفظ نصوصها المرفقة، فما خالفها من المعتقد المعروض مردود بها، وما لم تمسّه النصوص لا أحمّلها إياه. اقرأ النص وقارنه بنفسك يا شيخ، وقل «هات الدليل» لأعيد أقواها أو «درس» أعلّمك منه.")
         }
-        lines.append("تنبيه القرآن: نص القرآن نفسه غير مضاف بعد لسبب الحقوق، فلن أخترع آية ولا آخذها من الويب؛ ما استعملته هنا من كتبك المحملة وحدها.")
+        lines.append("تنبيه القرآن: آياتي من نص Tanzil العثماني 1.1 المحفوظ حرفياً بسورة ورقم، لا من الويب؛ والرد من القرآن وكتبك المضافة وحدها.")
         memory.remember(
             topic: topic,
             sources: outcome.records.map {
@@ -1226,12 +1358,18 @@ final class AppModel: ObservableObject {
         if !failures.isEmpty {
             lines.append("تعذّر في بحث النسبة: \(failures.joined(separator: "؛ ")).")
         }
-        lines.append("ثانياً — الادعاء كما قلته أنت: «\(claim.claim)» منسوباً إلى «\(claim.speaker)».")
+        // ادعاء معادٍ فيه إساءة إلى محمي يوصف محايداً مختصراً،
+        // ولا يتكرر لفظ سبّه في العرض ولا النطق ولا الذاكرة.
+        if SheikhGuard.isHostileInsult(claim.claim) {
+            lines.append("ثانياً — الادعاء كما وصلني فيه إساءة إلى الصحابة رضي الله عنهم أو أمهات المؤمنين أو الأنبياء عليهم السلام أو رموز الدين، منسوباً إلى «\(claim.speaker)»؛ وصفته ولم أكرر لفظه.")
+        } else {
+            lines.append("ثانياً — الادعاء كما قلته أنت: «\(claim.claim)» منسوباً إلى «\(claim.speaker)».")
+        }
         if claim.religious {
             if passages.isEmpty {
-                lines.append("ثالثاً — الرد من كتبك: لم أجده في مكتبتك، فلن أخترع رداً دينياً من الويب ولا من عندي. جرّب كلمات أقرب للفظ الكتب في الادعاء.")
+                lines.append("ثالثاً — الرد من القرآن وكتبك: لم أجده في مكتبتك، فلن أخترع رداً دينياً من الويب ولا من عندي. جرّب كلمات أقرب للفظ النصوص في الادعاء.")
             } else {
-                lines.append("ثالثاً — الرد من كتبك وحدها، ثقة أقوى مقطع \(confidence)، والنصوص المرفقة حرفية بمراجعها، وهي الحكم لا كلامي ولا كلام الويب:")
+                lines.append("ثالثاً — الرد من القرآن وكتبك وحدها، ثقة أقوى مقطع \(confidence)، والنصوص المرفقة حرفية بمراجعها، وهي الحكم لا كلامي ولا كلام الويب:")
                 for passage in passages {
                     lines.append("• \(passage.bookTitle) — \(passage.locator)")
                 }
@@ -1268,7 +1406,7 @@ final class AppModel: ObservableObject {
         isAnswering = true
         defer { isAnswering = false; activity = nil }
         var allPassages: [DisplayPassage] = []
-        var lines = ["يا شيخ، أقارن من كتبك وحدها: «\(first)» و«\(second)». الفرق يقرأ من لفظ النصين المرفقين، لا أخترع فرقاً من عندي:"]
+        var lines = ["يا شيخ، أقارن من القرآن وكتبك وحدها: «\(first)» و«\(second)». الفرق يقرأ من لفظ النصين المرفقين، لا أخترع فرقاً من عندي:"]
         for side in [first, second] {
             let found = await store.search(side, category: .trusted,
                                            onBook: { [weak self] title in
