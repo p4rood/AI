@@ -305,13 +305,9 @@ final class VoiceController: NSObject, ObservableObject, AVSpeechSynthesizerDele
         await withCheckedContinuation { continuation in
             speechContinuation = continuation
             activeUtterance = utterance
-            // إن رفض النظام إدراج النطق فلن يصل delegate أبداً، وبدون
-            // هذا الفحص تعلق المكالمة الحية في حالة «أتكلم» إلى الأبد.
-            if !synthesizer.speak(utterance) {
-                Task { @MainActor in
-                    if self.activeUtterance === utterance { self.finishSpeech() }
-                }
-            }
+            // speak في iOS لا ترجع قيمة؛ الانتهاء والإلغاء يصلان عبر
+            // delegate، وزر المقاطعة ينهي الاستمرارية أيضاً.
+            synthesizer.speak(utterance)
         }
     }
 
