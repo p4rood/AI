@@ -1558,11 +1558,20 @@ final class AppModel: ObservableObject {
             query: query, ranked: ranked,
             prefersLong: memory.prefersLong)
         let text = direct.headline + "\n" + direct.explanation
-        lastResults = direct.primary + direct.more
+        // روابط ذاكرة العلم خلف «المزيد من الأدلة»: تفسير
+        // الآية وشرح الحديث بسببهما وثقتهما، لا في وجه الجواب.
+        activity = .executing("أربط الآية بتفسيرها والحديث بشرحه…")
+        let related = await store.relatedEvidence(for: direct.primary)
+            .filter { candidate in
+                !direct.primary.contains(where: { $0.id == candidate.id })
+                    && !direct.more.contains(where: { $0.id == candidate.id })
+            }
+        let more = related + direct.more
+        lastResults = direct.primary + more
         messages.append(ChatMessage(
             isUser: false, text: text,
             passages: direct.primary,
-            morePassages: direct.more,
+            morePassages: more,
             hostilePassages: Array(hostile.prefix(2))))
         memory.recordAssistant(text)
         saveMemory()

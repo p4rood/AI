@@ -1107,15 +1107,27 @@ enum SheikhDirectAnswer {
         if value.contains("لحيه") {
             queries.append("أعفوا اللحى وقصوا الشوارب خالفوا المشركين")
         }
+        if value.contains("سرقه") || value.contains("سارق") {
+            queries.append("والسارق والسارقة فاقطعوا أيديهما جزاء بما كسبا")
+            queries.append("لا تقطع يد السارق إلا في ربع دينار فصاعدا")
+        }
+        if value.contains("زنا") || value.contains("زاني") {
+            queries.append("الزانية والزاني فاجلدوا كل واحد منهما مائة جلدة")
+            queries.append("ولا تقربوا الزنى إنه كان فاحشة وساء سبيلا")
+        }
         if value.contains("ربا") {
             queries.append("أحل الله البيع وحرم الربا")
+            queries.append("يمحق الله الربا ويربي الصدقات")
+            queries.append("لعن الله آكل الربا وموكله")
         }
-        if value.contains("خمر") {
+        if value.contains("خمر") || value.contains("مسكر") {
             queries.append("إنما الخمر والميسر والأنصاب والأزلام رجس فاجتنبوه")
+            queries.append("كل مسكر خمر وكل خمر حرام")
         }
         if value.contains("توحيد") {
             queries.append("وما خلقت الجن والإنس إلا ليعبدون")
             queries.append("اعبدوا الله ولا تشركوا به شيئا")
+            queries.append("فاعلم أنه لا إله إلا الله")
         }
         return queries
     }
@@ -1129,10 +1141,13 @@ enum SheikhDirectAnswer {
 
     /// أصناف الحسم بلفظ النصوص نفسها، بصيغة ما بعد التجريد.
     private static let verdictPhrases: [(String, [String])] = [
+        ("hadd", ["فاقطعوا ايديهما", "قطع يد السارق", "فاجلدوا",
+                  "مائه جلده", "مئه جلده", "حد الزنا"]),
         ("kufr", ["فقد كفر", "بين الشرك والكفر", "اسم الكفر",
                   "كفر", "شرك", "كافر", "مشرك"]),
-        ("haram", ["لا يجوز", "حرام", "محرم", "حرم الله", "نهي عن",
-                   "اجتنبوه", "رجس"]),
+        ("haram", ["حرم الربا", "لا تقربوا الزني", "كل خمر حرام",
+                   "لا يجوز", "حرام", "محرم", "حرم الله", "نهي عن",
+                   "فاجتنبوه", "اجتنبوه", "رجس"]),
         ("wajib", ["واجب", "فرض", "يجب", "كتب عليكم"]),
         ("bidah", ["بدعه", "محدثه", "كل بدعه ضلاله"]),
         ("makruh", ["مكروه", "يكره"]),
@@ -1157,9 +1172,11 @@ enum SheikhDirectAnswer {
         let verdict = bestVerdict(ranked: ranked,
                                   subjectForms: subjectForms,
                                   queryValue: value)
+        // أقوى آية وأقوى حديث فقط في الوجه، ولو طلب الطول؛
+        // الطول مكانه «المزيد من الأدلة» لا جدار في الجواب.
+        _ = prefersLong
         let primary = selectPrimary(ranked: ranked, verdict: verdict,
-                                    subjectForms: subjectForms,
-                                    cap: prefersLong ? 3 : 2)
+                                    subjectForms: subjectForms, cap: 2)
         let primaryIDs = Set(primary.map { $0.id })
         let more = ranked.map { $0.passage }
             .filter { !primaryIDs.contains($0.id) }
@@ -1172,7 +1189,8 @@ enum SheikhDirectAnswer {
         }
         let (headline, explanation) = wording(
             query: query, value: value, verdict: verdict,
-            primary: shown, subjectTokens: subjectTokens)
+            primary: shown, ranked: ranked,
+            subjectTokens: subjectTokens)
         return Result(headline: headline, explanation: explanation,
                       primary: shown, more: Array(more),
                       evidenceIDs: shown.map { $0.id })
@@ -1253,6 +1271,16 @@ enum SheikhDirectAnswer {
                         .contains(form)
                 })
         }?.passage)
+        // أقوى حديث صحيحين بموضوع السؤال، فإن كان لفظ الحسم
+        // فيه فهو نفسه، وإلا فلفظ الحسم إن لم يوجد حديث.
+        add(ranked.first { item in
+            ["bukhari", "muslim"].contains(item.passage.bookID)
+                && subjectForms.contains(where: { form in
+                    QuranText.searchNormalized(
+                        item.passage.heading + " " + item.passage.text)
+                        .contains(form)
+                })
+        }?.passage)
         add(verdict?.passage)
         for item in ranked where chosen.count < cap {
             if chosen.contains(where: {
@@ -1271,8 +1299,10 @@ enum SheikhDirectAnswer {
                           verdictPhrase: String?) -> DisplayPassage {
         if passage.bookID == "quran-tanzil"
             || passage.text.count <= 460 { return passage }
-        let anchors = ["ترك الصلاة", "الصلاة", "المعازف", "اللحى",
-                       "الربا", "الخمر", "التوحيد"]
+        let anchors = ["فاقطعوا أيديهما", "السارق", "فاجلدوا",
+                       "الزانية", "ترك الصلاة", "الصلاة", "المعازف",
+                       "اللحى", "الربا", "الخمر", "التوحيد",
+                       "لا إله إلا الله"]
             + subjectForms.filter { $0.count >= 3 }
         var center: String.Index?
         for anchor in anchors {
@@ -1311,9 +1341,13 @@ enum SheikhDirectAnswer {
                        fullText: passage.fullText ?? passage.text)
     }
 
+    /// جواب بحزم ومباشرة ثم سطران فقط: مرجع الدليل، وقيد
+    /// مهم أو خلاف ظاهر أو حالة النص. لا شرح طويل ولا رمي
+    /// نصوص؛ الدليل نفسه آية وحديث تحت الجواب.
     private static func wording(
         query: String, value: String, verdict: Verdict?,
         primary: [DisplayPassage],
+        ranked: [SheikhMind.RankedEvidence],
         subjectTokens: [String]) -> (String, String) {
         let subject = subjectTokens.isEmpty
             ? "هذا" : subjectTokens.prefix(3).joined(separator: " ")
@@ -1321,62 +1355,106 @@ enum SheikhDirectAnswer {
             || value.contains("يصير") || value.contains("يجوز")
         guard let verdict else {
             let first = primary.first
-            let quote = first.map {
-                String($0.text.prefix(200))
-            } ?? ""
+            let quote = first.map { String($0.text.prefix(180)) } ?? ""
             let headline = first == nil
-                ? "يا شيخ، لم أجده في مكتبتك."
-                : "يا شيخ، أقوى ما في كتبك في «\(subject)» هو هذا النص، ولم أجد فيه لفظ حسم صريحاً بسؤالك، فلن أخترع حكماً: «\(quote)»"
-            let explanation = first.map {
-                "هذا من \($0.bookTitle) — \($0.locator)، واقتباسه القصير تحت بمرجعه، وبقية النصوص خلف «المزيد من الأدلة». إن قصدت غير هذا فقل «لا أقصد هذا، قصدي كذا»."
-            } ?? "لن أخترع جواباً من خارجها."
-            return (headline, explanation)
+                ? "يا شيخ، لم أجده في مكتبتك، ولا أعرف له دليلاً فيها."
+                : "يا شيخ، لم أجد في كتبك لفظ حسم صريحاً في «\(subject)»، فلن أخترع حكماً؛ أقوى نص وجدته: «\(quote)»"
+            let line1 = first.map {
+                "المرجع: \($0.bookTitle) — \($0.locator)\($0.provisional ? " (نص رقمي مؤقت غير مدقق)" : "")."
+            } ?? "الدين عندي من القرآن وكتبك فقط، لا من الويب."
+            let line2 = "إن قصدت غير هذا فقل «لا أقصد هذا، قصدي كذا»، وبقية النصوص خلف «المزيد من الأدلة»."
+            return (headline, line1 + "\n" + line2)
         }
         let prayerLeaving = value.contains("صلاه")
             && ["ترك", "تارك", "يترك", "ما يصلي", "لا يصلي"]
                 .contains(where: { value.contains($0) })
         let headline: String
         switch verdict.kind {
+        case "hadd":
+            if value.contains("سرقه") || value.contains("سارق") {
+                headline = "السرقة حرام يا شيخ، وحدّها في نص كتبك قطع يد السارق والسارقة؛ هذا حكم النص بلفظه، لا رأيي."
+            } else if value.contains("زنا") || value.contains("زاني") {
+                headline = "الزنا حرام يا شيخ، وحدّ الزانية والزاني في نص كتبك مائة جلدة؛ هذا حكم النص بلفظه، لا رأيي."
+            } else {
+                headline = "هذا حدّ ثابت في نص كتبك بلفظه يا شيخ، لا أخففه ولا أزيده."
+            }
         case "kufr":
             if prayerLeaving {
                 headline = "نعم يا شيخ، تارك الصلاة كافر. النص سمّى تركها كفراً وشركاً بلفظه، فلا أميّع الحكم ولا أجاملك فيه."
-            } else if value.contains("مسلم")
-                        && !value.contains("كافر") {
+            } else if value.contains("مسلم") && !value.contains("كافر") {
                 headline = "لا يا شيخ، ليس هذا من الإسلام في نص كتبك؛ النص قرنه بلفظ «\(verdict.phrase)»."
             } else {
                 headline = yesNo
-                    ? "نعم يا شيخ، هذا كفر بحسب نص كتبك المرفق بلفظه."
-                    : "هذا كفر يا شيخ بحسب نص كتبك المرفق بلفظه."
+                    ? "نعم يا شيخ، هذا كفر بحسب نص كتبك بلفظه."
+                    : "هذا كفر يا شيخ بحسب نص كتبك بلفظه."
             }
         case "haram":
-            headline = value.contains("يجوز") || value.contains("يصير")
-                ? "لا يا شيخ، لا يجوز؛ هذا حرام بحسب نص كتبك المرفق بلفظه."
-                : "هذا حرام يا شيخ بحسب نص كتبك المرفق بلفظه، فلا تقربه."
+            if value.contains("ربا") {
+                headline = "الربا حرام يا شيخ، لا يجوز قليله ولا كثيره بحسب نص كتبك بلفظه؛ فاتركه."
+            } else if value.contains("خمر") || value.contains("مسكر") {
+                headline = "الخمر حرام يا شيخ، وكل مسكر خمر بحسب نص كتبك بلفظه؛ فاجتنبه."
+            } else if value.contains("زنا") {
+                headline = "الزنا حرام يا شيخ، والنص نهى حتى عن قربانه؛ فلا تقربه."
+            } else {
+                headline = value.contains("يجوز") || value.contains("يصير")
+                    ? "لا يا شيخ، لا يجوز؛ هذا حرام بحسب نص كتبك بلفظه."
+                    : "هذا حرام يا شيخ بحسب نص كتبك بلفظه، فلا تقربه."
+            }
         case "wajib":
-            headline = yesNo
-                ? "نعم يا شيخ، هذا واجب بحسب نص كتبك المرفق بلفظه."
-                : "هذا واجب يا شيخ بحسب نص كتبك المرفق بلفظه."
+            if value.contains("توحيد") {
+                headline = "التوحيد واجب يا شيخ، وهو أن تعبد الله وحده ولا تشرك به شيئاً؛ هذا أصل دينك في نص كتبك."
+            } else {
+                headline = yesNo
+                    ? "نعم يا شيخ، هذا واجب بحسب نص كتبك بلفظه."
+                    : "هذا واجب يا شيخ بحسب نص كتبك بلفظه."
+            }
         case "bidah":
-            headline = "هذه بدعة يا شيخ بحسب نص كتبك المرفق بلفظه، فاتركها."
+            headline = "هذه بدعة يا شيخ بحسب نص كتبك بلفظه، فاتركها."
         case "makruh":
-            headline = "هذا مكروه يا شيخ بحسب نص كتبك المرفق بلفظه."
+            headline = "هذا مكروه يا شيخ بحسب نص كتبك بلفظه."
         case "halal":
             headline = yesNo
-                ? "نعم يا شيخ، يجوز؛ نص كتبك المرفق يقرنه بلفظ «\(verdict.phrase)»."
-                : "هذا مباح يا شيخ بحسب نص كتبك المرفق بلفظه."
+                ? "نعم يا شيخ، يجوز؛ نص كتبك يقرنه بلفظ «\(verdict.phrase)»."
+                : "هذا مباح يا شيخ بحسب نص كتبك بلفظه."
         default:
-            headline = "هذا سنة يا شيخ بحسب نص كتبك المرفق بلفظه."
+            headline = "هذا سنة يا شيخ بحسب نص كتبك بلفظه."
         }
-        var explanation = "صلة الدليل بسؤالك: النص في \(verdict.passage.bookTitle) — \(verdict.passage.locator) يذكر موضوعك ويقرنه بلفظ «\(verdict.phrase)» قريباً منه، فهو حسم في سؤالك لا مجرد ذكر عابر. الاقتباس القصير تحت حرفي بمرجعه، وبقية النصوص خلف «المزيد من الأدلة»."
-        if verdict.kind == "kufr" {
-            explanation += " والقيد الذي لا أتجاوزه: هذا حكم النص على الفعل ومن تركه؛ تنزيله على شخص بعينه لا أطلقه من سؤال عام بلا تحقق حاله، فارجع إلى الصلاة ولا تؤخر التوبة."
+        let kindLabel = SheikhKnowledge.kind(
+            bookID: verdict.passage.bookID).label
+        let line1 = "الدليل \(kindLabel) بلفظ «\(verdict.phrase)»: \(verdict.passage.bookTitle) — \(verdict.passage.locator)\(verdict.passage.provisional ? " (نص رقمي مؤقت غير مدقق)" : "")."
+        // قيد مهم واحد بسطر: خلاف ظاهر لا يُخفى، أو تنزيل
+        // الحكم على شخص، أو شرط/استثناء السائل، أو حدّ النص.
+        let opposing: [String: String] = [
+            "haram": "halal", "halal": "haram",
+            "wajib": "makruh", "kufr": "halal",
+        ]
+        var line2 = "هذا حكم النص على الفعل؛ تنزيله على شخص بعينه يحتاج تحقق حاله وشروطه، فلا أطلقه من سؤال عام."
+        if let opposite = opposing[verdict.kind] {
+            let phrases = SheikhKnowledge.rulingPhrases
+                .first { $0.id == opposite }?.phrases ?? []
+            let subjectForms = PrivateBrain.queryGroups(subjectTokens)
+                .flatMap { $0 }
+            let hasOpposing = ranked.contains { item in
+                item.passage.id != verdict.passage.id
+                    && phrases.contains(where: { phrase in
+                        QuranText.searchNormalized(item.passage.text)
+                            .contains(phrase)
+                    })
+                    && subjectForms.contains(where: { form in
+                        QuranText.searchNormalized(item.passage.text)
+                            .contains(form)
+                    })
+            }
+            if hasOpposing {
+                line2 = "تنبيه أمانة: في كتبك أيضاً لفظ ظاهر مخالف في «المزيد من الأدلة»، لا أخفيه؛ قارنه بمرجعه قبل التنزيل."
+            }
         }
         if SheikhMind.isConditional(value) {
-            explanation += " وانتبه لشرطك في السؤال وطبّقه على لفظ النص كما هو."
+            line2 = "انتبه لشرطك في السؤال وطبّقه على لفظ النص كما هو؛ ما لم يذكره النص لا أثبته له."
+        } else if SheikhMind.hasException(value) {
+            line2 = "استثناءك بـ«بس/لكن/إلا» يحتاج نصاً يذكر حالك المستثناة بلفظها؛ إن لم تجده في المرفق فحدّدها وأبحث بكلماتها."
         }
-        if SheikhMind.hasException(value) {
-            explanation += " واستثناءك بـ«بس/لكن/إلا» يحتاج نصاً يذكر حالك المستثناة بلفظها؛ إن لم تجده في المرفق فحدّدها وأبحث بكلماتها."
-        }
-        return (headline, explanation)
+        return (headline, line1 + "\n" + line2)
     }
+
 }

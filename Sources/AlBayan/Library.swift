@@ -152,6 +152,12 @@ final class LibraryStore: ObservableObject {
         booksDirectory.appendingPathComponent(bookID, isDirectory: true)
             .appendingPathComponent("index.tsv")
     }
+    /// ذاكرة العلم لكل كتاب: عقدة لكل مقطع بمعرفه وبابه
+    /// وموضوعاته وأحكامه ومراجع آياته وأحاديثه وبصمته.
+    nonisolated static func knowledgeURL(_ bookID: String) -> URL {
+        booksDirectory.appendingPathComponent(bookID, isDirectory: true)
+            .appendingPathComponent("knowledge.jsonl")
+    }
 
     init() {
         if let data = try? Data(contentsOf: legacyURL),
@@ -172,6 +178,7 @@ final class LibraryStore: ObservableObject {
     }
 
     func hidePassage(_ id: String) {
+        KnowledgeCache.shared.invalidate()
         hiddenPassageIDs.insert(id)
         if let data = try? JSONEncoder().encode(hiddenPassageIDs) {
             try? data.write(to: hiddenURL, options: .atomic)
@@ -179,6 +186,7 @@ final class LibraryStore: ObservableObject {
     }
 
     func restorePassage(_ id: String) {
+        KnowledgeCache.shared.invalidate()
         hiddenPassageIDs.remove(id)
         if let data = try? JSONEncoder().encode(hiddenPassageIDs) {
             try? data.write(to: hiddenURL, options: .atomic)
@@ -229,6 +237,7 @@ final class LibraryStore: ObservableObject {
             try? FileManager.default.removeItem(at: destination)
             try FileManager.default.moveItem(at: temporary, to: destination)
             installed[book.id] = InstalledInfo(chunkCount: totalChunks, bytes: totalBytes, installedAt: Date())
+            KnowledgeCache.shared.invalidate(bookID: book.id)
             saveManifest()
             status[book.id] = "يبني فهرس البحث السريع…"
             // فشل الفهرس لا يلغي التثبيت: البحث يبنيه عند أول استعمال
@@ -254,6 +263,7 @@ final class LibraryStore: ObservableObject {
 
     func removeCatalog(_ book: CatalogBook) {
         guard book.id != "quran-tanzil" else { return }
+        KnowledgeCache.shared.invalidate(bookID: book.id)
         try? FileManager.default.removeItem(
             at: Self.booksDirectory.appendingPathComponent(book.id, isDirectory: true))
         installed[book.id] = nil
@@ -262,6 +272,7 @@ final class LibraryStore: ObservableObject {
     }
 
     func remove(_ book: Book) {
+        KnowledgeCache.shared.invalidate()
         books.removeAll { $0.id == book.id }
         saveLegacy()
     }
@@ -308,6 +319,7 @@ final class LibraryStore: ObservableObject {
             message = "تعذّرت قراءة PDF أو لا نص قابلاً للاستخراج فيه؛ قد يكون مصوراً ويحتاج OCR."
             return
         }
+        KnowledgeCache.shared.invalidate()
         books.removeAll { $0.title == imported.title && $0.effectiveCategory == category }
         books.append(imported)
         books.sort { $0.title < $1.title }
@@ -357,6 +369,19 @@ final class LibraryStore: ObservableObject {
                 onBook: (@MainActor (String) -> Void)? = nil) async -> [DisplayPassage] {
         let tokens = Self.tokens(query)
         guard !tokens.isEmpty else { return [] }
+        // كاش سريع بمفتاح حالة المكتبة: كتب مثبتة ومقاطع مخفية
+        // وكتب PDF، فلا نتيجة قديمة بعد حذف أو إخفاء أو إضافة.
+        let cacheKey = [
+            category.rawValue, Self.normalized(query),
+            installed.keys.sorted().joined(separator: ","),
+            String(hiddenPassageIDs.count),
+            books.map { "\($0.id.uuidString):\($0.passages.count)" }
+                .joined(separator: ","),
+            QuranStore.shared.isReady ? "quran" : "noquran",
+        ].joined(separator: "|")
+        if let cached = KnowledgeCache.shared.result(for: cacheKey) {
+            return cached
+        }
         let groups = PrivateBrain.queryGroups(tokens)
         let hidden = hiddenPassageIDs
         var scored: [(Double, DisplayPassage)] = []
@@ -379,7 +404,8 @@ final class LibraryStore: ObservableObject {
                 searchStatus = "يبحث في \(book.title)…"
                 onBook?(book.title)
                 let found = await Task.detached(priority: .userInitiated) {
-                    Self.searchChunks(bookID: book.id, title: book.title, groups: groups, hidden: hidden)
+                    Self.searchChunks(bookID: book.id, title: book.title,
+                                      query: query, groups: groups, hidden: hidden)
                 }.value
                 scored.append(contentsOf: found)
             }
@@ -397,7 +423,84 @@ final class LibraryStore: ObservableObject {
                     heading: "", text: passage.text, category: category, provisional: false)))
             }
         }
-        return scored.sorted { $0.0 > $1.0 }.prefix(10).map { $0.1 }
+        let result = scored.sorted { $0.0 > $1.0 }.prefix(10).map { $0.1 }
+        KnowledgeCache.shared.store(result, for: cacheKey)
+        return result
+    }
+
+    /// بحث موجه في كتاب واحد لروابط ذاكرة العلم: آية إلى
+    /// تفسير الطبري، وحديث إلى شرح فتح الباري، بمرجع اللفظ
+    /// وبصمته. الرابط مرشح بسببه وثقته، لا ادعاء مضمون.
+    func relatedEvidence(for primary: [DisplayPassage]) async -> [DisplayPassage] {
+        var related: [DisplayPassage] = []
+        for passage in primary {
+            let targetID: String?
+            switch passage.bookID {
+            case "quran-tanzil": targetID = "tabari"
+            case "bukhari": targetID = "fath-al-bari"
+            default: targetID = nil
+            }
+            guard let targetID, installed[targetID] != nil,
+                  let target = Catalog.books.first(where: { $0.id == targetID })
+            else { continue }
+            let query = SheikhKnowledge.linkQuery(for: passage)
+            let tokens = Self.tokens(query)
+            guard !tokens.isEmpty else { continue }
+            let groups = PrivateBrain.queryGroups(tokens)
+            let hidden = hiddenPassageIDs
+            let found = await Task.detached(priority: .utility) {
+                Self.searchChunks(bookID: targetID, title: target.title,
+                                  query: query, groups: groups, hidden: hidden)
+            }.value
+            let sourceNode = SheikhKnowledge.node(for: passage)
+            for (_, candidate) in found.prefix(4) {
+                let candidateNode = SheikhKnowledge.node(for: candidate)
+                guard let link = SheikhKnowledge.link(
+                    from: sourceNode, to: candidateNode),
+                      !related.contains(where: { $0.id == candidate.id })
+                else { continue }
+                let labelled = DisplayPassage(
+                    id: candidate.id, bookID: candidate.bookID,
+                    bookTitle: candidate.bookTitle,
+                    locator: candidate.locator,
+                    heading: "\(link.relation) — \(link.reason) (ثقة الرابط \(link.confidence)٪). "
+                        + candidate.heading,
+                    text: candidate.text, category: candidate.category,
+                    provisional: candidate.provisional,
+                    fullText: candidate.fullText)
+                related.append(labelled)
+                break
+            }
+        }
+        return related
+    }
+
+    /// عقد ذاكرة علم كتاب مثبت من ملفها الدائم، بكاش ذاكرة.
+    /// إن غابت (كتاب قبل هذه النسخة) بُنيت مع فهرس البحث.
+    func knowledgeNodes(bookID: String) async -> [KnowledgeNode] {
+        if let cached = KnowledgeCache.shared.nodes(for: bookID) {
+            return cached
+        }
+        let nodes = await Task.detached(priority: .utility) { () -> [KnowledgeNode] in
+            if !FileManager.default.fileExists(
+                atPath: Self.knowledgeURL(bookID).path) {
+                _ = Self.buildIndex(bookID: bookID)
+            }
+            guard let reader = LineReader(Self.knowledgeURL(bookID))
+            else { return [] }
+            defer { reader.close() }
+            let decoder = JSONDecoder()
+            var result: [KnowledgeNode] = []
+            while let line = reader.nextLine() {
+                if let node = try? decoder.decode(
+                    KnowledgeNode.self, from: Data(line.utf8)) {
+                    result.append(node)
+                }
+            }
+            return result
+        }.value
+        KnowledgeCache.shared.storeNodes(nodes, for: bookID)
+        return nodes
     }
 
     // MARK: فهرس مقلوب دائم
@@ -415,9 +518,20 @@ final class LibraryStore: ObservableObject {
         guard let reader = LineReader(chunks) else { return false }
         defer { reader.close() }
         let decoder = JSONDecoder()
+        let encoder = JSONEncoder()
         var postings: [String: [(Int, Int)]] = [:]
         var offsets: [Int64] = []
         var ordinal = 0
+        // عقد ذاكرة العلم تُكتب متدفقة بجانب الفهرس، فلا تُحمل
+        // عقد كتاب ضخم كلها في الذاكرة أثناء البناء.
+        let knowledgeDestination = knowledgeURL(bookID)
+        let knowledgeTemporary = knowledgeDestination
+            .appendingPathExtension("tmp")
+        try? FileManager.default.removeItem(at: knowledgeTemporary)
+        let knowledgeOutput = FileManager.default.createFile(
+            atPath: knowledgeTemporary.path, contents: nil)
+            ? try? FileHandle(forWritingTo: knowledgeTemporary) : nil
+        var knowledgeOK = knowledgeOutput != nil
         while let line = reader.nextLine() {
             offsets.append(reader.lineStartOffset)
             if let chunk = try? decoder.decode(StoredChunk.self, from: Data(line.utf8)) {
@@ -427,11 +541,44 @@ final class LibraryStore: ObservableObject {
                 where word.count >= 2 && word.count <= 30 {
                     counts[word, default: 0] += 1
                 }
+                // مداخل ذاكرة العلم في الفهرس المقلوب نفسه:
+                // موضوع وحكم ومرجع آية وحديث وباب، فيصلها
+                // البحث بلا مسح عقد الكتاب كلها.
+                let node = SheikhKnowledge.node(
+                    bookID: bookID, ordinal: ordinal, chunk: chunk)
+                for topic in node.topics { counts["__topic_\(topic)"] = 1 }
+                for ruling in node.rulings { counts["__ruling_\(ruling)"] = 1 }
+                for ref in node.verseRefs {
+                    counts["__verse_" + ref.replacingOccurrences(
+                        of: ":", with: "_")] = 1
+                }
+                for ref in node.hadithRefs {
+                    counts["__hadith_" + ref.filter { $0.isNumber }] = 1
+                }
+                if !node.chapter.isEmpty {
+                    counts["__chapter"] = 1
+                }
                 for (word, count) in counts {
                     postings[word, default: []].append((ordinal, count))
                 }
+                if knowledgeOK, let knowledgeOutput {
+                    do {
+                        try knowledgeOutput.write(
+                            contentsOf: encoder.encode(node))
+                        try knowledgeOutput.write(contentsOf: Data([0x0A]))
+                    } catch { knowledgeOK = false }
+                }
             }
             ordinal += 1
+        }
+        if let knowledgeOutput { try? knowledgeOutput.close() }
+        if knowledgeOK {
+            try? FileManager.default.removeItem(at: knowledgeDestination)
+            knowledgeOK = (try? FileManager.default.moveItem(
+                at: knowledgeTemporary, to: knowledgeDestination)) != nil
+        }
+        if !knowledgeOK {
+            try? FileManager.default.removeItem(at: knowledgeTemporary)
         }
         guard ordinal > 0,
               let attributes = try? FileManager.default.attributesOfItem(atPath: chunks.path),
@@ -446,7 +593,7 @@ final class LibraryStore: ObservableObject {
             guard ok else { return }
             do { try output.write(contentsOf: Data(text.utf8)) } catch { ok = false }
         }
-        write("#v1\t\(ordinal)\t\(size.int64Value)\n")
+        write("#v2\t\(ordinal)\t\(size.int64Value)\n")
         write(offsets.map { String($0) }.joined(separator: ",") + "\n")
         var batch = ""
         for word in postings.keys.sorted() {
@@ -475,13 +622,14 @@ final class LibraryStore: ObservableObject {
     /// فرق معلن وحيد: تكرار الوثائق وعددها يشملان مقاطع أخفاها
     /// المستخدم (تُستبعد من النتائج كما كانت)، أثره في الترتيب هامشي.
     nonisolated private static func searchIndexed(
-        bookID: String, title: String, groups: [[String]], hidden: Set<String>
+        bookID: String, title: String, query: String,
+        groups: [[String]], hidden: Set<String>
     ) -> [(Double, DisplayPassage)]? {
         guard let reader = LineReader(indexURL(bookID)) else { return nil }
         defer { reader.close() }
         guard let header = reader.nextLine() else { return nil }
         let head = header.split(separator: "\t")
-        guard head.count == 3, head[0] == "#v1",
+        guard head.count == 3, head[0] == "#v2",
               let chunkCount = Int(head[1]), let chunksBytes = Int64(head[2]),
               let attributes = try? FileManager.default.attributesOfItem(
                   atPath: chunksURL(bookID).path),
@@ -497,11 +645,41 @@ final class LibraryStore: ObservableObject {
             for form in group { formGroups[form, default: []].append(index) }
         }
         let forms = Array(formGroups.keys)
+        // مداخل ذاكرة العلم المطلوبة من سؤال المستخدم نفسه:
+        // موضوعاته وأحكامه ومراجع آياته وأحاديثه الصريحة.
+        let normalizedQuery = QuranText.searchNormalized(query)
+        var wantedSpecial: Set<String> = []
+        for topic in SheikhKnowledge.topicIDs(in: normalizedQuery) {
+            wantedSpecial.insert("__topic_\(topic)")
+        }
+        for ruling in SheikhKnowledge.rulingIDs(in: normalizedQuery) {
+            wantedSpecial.insert("__ruling_\(ruling)")
+        }
+        for ref in SheikhKnowledge.verseRefs(in: query) {
+            wantedSpecial.insert("__verse_" + ref.replacingOccurrences(
+                of: ":", with: "_"))
+        }
+        for ref in SheikhKnowledge.hadithRefs(in: query) {
+            wantedSpecial.insert("__hadith_" + ref.filter { $0.isNumber })
+        }
+        var knowledgeBoost: [Int: Double] = [:]
         // رقم المقطع ← صيغة ← مجموع مرات ظهورها فيه (بسقف المسح 20).
         var totals: [Int: [String: Int]] = [:]
         while let line = reader.nextLine() {
             guard let tab = line.firstIndex(of: "\t") else { continue }
             let word = String(line[..<tab])
+            if wantedSpecial.contains(word) {
+                for pair in line[line.index(after: tab)...].split(separator: ",") {
+                    let parts = pair.split(separator: ":")
+                    if parts.count == 2, let ord = Int(parts[0]) {
+                        knowledgeBoost[ord, default: 0] +=
+                            word.hasPrefix("__verse_")
+                            || word.hasPrefix("__hadith_") ? 12 : 4
+                    }
+                }
+                continue
+            }
+            if word.hasPrefix("__") { continue }
             let matching = forms.filter { word.contains($0) }
             guard !matching.isEmpty else { continue }
             for pair in line[line.index(after: tab)...].split(separator: ",") {
@@ -541,7 +719,15 @@ final class LibraryStore: ObservableObject {
                 value += (1 + log(Double(frequencies[index]))) * idf
             }
             if frequencies.allSatisfy({ $0 > 0 }) { value += 3 }
+            value += knowledgeBoost[ord] ?? 0
             candidates.append((value, ord))
+        }
+        // مقطع يعرفه فهرس الموضوع/الحكم/المرجع وإن فاتته صيغ
+        // الكلمات: يدخل مرشحاً بدرجة مدخله وحده.
+        let candidateOrds = Set(candidates.map { $0.1 })
+        for (ord, boost) in knowledgeBoost
+        where !candidateOrds.contains(ord) && boost >= 8 {
+            candidates.append((boost, ord))
         }
         candidates.sort { $0.0 > $1.0 }
         // جلب المرشحين بالإزاحة بترتيب الدرجة حتى 10 غير مخفية؛
@@ -585,15 +771,18 @@ final class LibraryStore: ObservableObject {
     /// TF-IDF داخل الكتاب: الفهرس المقلوب أولاً، فإن غاب بُني مرة
     /// (كتب ثبتت قبل هذه النسخة)، فإن تعذر فمسح متدفق كامل كما كان.
     nonisolated private static func searchChunks(
-        bookID: String, title: String, groups: [[String]], hidden: Set<String>
+        bookID: String, title: String, query: String,
+        groups: [[String]], hidden: Set<String>
     ) -> [(Double, DisplayPassage)] {
         if let indexed = searchIndexed(bookID: bookID, title: title,
-                                       groups: groups, hidden: hidden) {
+                                       query: query, groups: groups,
+                                       hidden: hidden) {
             return indexed
         }
         if buildIndex(bookID: bookID),
            let indexed = searchIndexed(bookID: bookID, title: title,
-                                       groups: groups, hidden: hidden) {
+                                       query: query, groups: groups,
+                                       hidden: hidden) {
             return indexed
         }
         guard let reader = LineReader(chunksURL(bookID)) else { return [] }

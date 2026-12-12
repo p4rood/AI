@@ -437,6 +437,12 @@ private struct PassageView: View {
             VStack(alignment: .leading, spacing: 14) {
                 Text("\(passage.bookTitle) — \(passage.locator)").font(.headline)
                 if !passage.heading.isEmpty { Text(passage.heading).font(.subheadline) }
+                if !passage.heading.isEmpty,
+                   passage.bookID != "quran-tanzil" {
+                    Text(passage.heading)
+                        .font(.caption2).foregroundStyle(.secondary)
+                        .multilineTextAlignment(.leading)
+                }
                 if passage.bookID == "quran-tanzil" {
                     Text(QuranStore.attribution)
                         .font(.caption).foregroundStyle(.secondary)
@@ -570,7 +576,8 @@ private struct ConversationView: View {
                 .padding(.top, 6)
                 .padding(.bottom, model.activeKeyboardID == nil ? 14 : 0)
         }
-        .background(Color.white)
+        // خلفية بيضاء مائلة للرمادي الفاتح جداً كاللقطة.
+        .background(Color(white: 0.985))
         .environment(\.colorScheme, .light)
         .toolbar(.hidden, for: .navigationBar)
     }
@@ -776,53 +783,42 @@ private struct ConversationView: View {
     @ViewBuilder
     private func bubble(_ message: ChatMessage) -> some View {
         if message.isUser {
-            HStack {
-                Spacer(minLength: 90)
-                Text(message.text)
-                    .font(.title3)
-                    .foregroundStyle(.black)
-                    .multilineTextAlignment(.leading)
-                    .textSelection(.enabled)
-                    .padding(.horizontal, 18)
-                    .padding(.vertical, 12)
-                    .background(Color(red: 0.78, green: 0.87, blue: 0.98),
-                                in: RoundedRectangle(cornerRadius: 24))
-            }
-        } else {
-            HStack(alignment: .top) {
-                VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .trailing, spacing: 4) {
+                HStack {
+                    Spacer(minLength: 110)
                     Text(message.text)
                         .font(.title3)
                         .foregroundStyle(.black)
                         .multilineTextAlignment(.leading)
+                        .lineSpacing(6)
                         .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    ForEach(message.passages) { passage in
-                        passageButton(passage)
-                    }
-                    if !message.morePassages.isEmpty {
-                        DisclosureGroup(
-                            "المزيد من الأدلة (\(message.morePassages.count))") {
-                            VStack(alignment: .leading, spacing: 10) {
-                                ForEach(message.morePassages) { passage in
-                                    passageButton(passage)
-                                }
-                            }
-                            .padding(.top, 8)
+                        .padding(.horizontal, 20)
+                        .padding(.vertical, 14)
+                        .background(Color(red: 0.78, green: 0.87, blue: 0.98),
+                                    in: RoundedRectangle(cornerRadius: 28))
+                }
+                messageActions(message)
+            }
+        } else {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(alignment: .top) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text(message.text)
+                            .font(.title3)
+                            .foregroundStyle(.black)
+                            .multilineTextAlignment(.leading)
+                            .lineSpacing(6)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        ForEach(message.passages) { passage in
+                            passageButton(passage)
                         }
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                    }
-                    if !message.externalRecords.isEmpty {
-                        ForEach(Array(message.externalRecords.prefix(3))) { record in
-                            recordRow(record)
-                        }
-                        if message.externalRecords.count > 3 {
+                        if !message.morePassages.isEmpty {
                             DisclosureGroup(
-                                "بقية المصادر (\(message.externalRecords.count - 3))") {
+                                "المزيد من الأدلة (\(message.morePassages.count))") {
                                 VStack(alignment: .leading, spacing: 10) {
-                                    ForEach(Array(message.externalRecords.dropFirst(3))) { record in
-                                        recordRow(record)
+                                    ForEach(message.morePassages) { passage in
+                                        passageButton(passage)
                                     }
                                 }
                                 .padding(.top, 8)
@@ -830,28 +826,68 @@ private struct ConversationView: View {
                             .font(.callout)
                             .foregroundStyle(.secondary)
                         }
-                    }
-                    if !message.hostilePassages.isEmpty {
-                        DisclosureGroup(
-                            "تحذير: نصوص في الخانة المعادية لا تُعتمد دليلاً") {
-                            VStack(alignment: .leading, spacing: 10) {
-                                ForEach(message.hostilePassages) { passage in
-                                    passageButton(passage)
-                                }
+                        if !message.externalRecords.isEmpty {
+                            ForEach(Array(message.externalRecords.prefix(3))) { record in
+                                recordRow(record)
                             }
-                            .padding(.top, 8)
+                            if message.externalRecords.count > 3 {
+                                DisclosureGroup(
+                                    "بقية المصادر (\(message.externalRecords.count - 3))") {
+                                    VStack(alignment: .leading, spacing: 10) {
+                                        ForEach(Array(message.externalRecords.dropFirst(3))) { record in
+                                            recordRow(record)
+                                        }
+                                    }
+                                    .padding(.top, 8)
+                                }
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                            }
                         }
-                        .font(.callout)
-                        .foregroundStyle(.red)
+                        if !message.hostilePassages.isEmpty {
+                            DisclosureGroup(
+                                "تحذير: نصوص في الخانة المعادية لا تُعتمد دليلاً") {
+                                VStack(alignment: .leading, spacing: 10) {
+                                    ForEach(message.hostilePassages) { passage in
+                                        passageButton(passage)
+                                    }
+                                }
+                                .padding(.top, 8)
+                            }
+                            .font(.callout)
+                            .foregroundStyle(.red)
+                        }
                     }
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 16)
+                    .background(Color(white: 0.93),
+                                in: RoundedRectangle(cornerRadius: 28))
+                    Spacer(minLength: 56)
                 }
-                .padding(.horizontal, 18)
-                .padding(.vertical, 14)
-                .background(Color(white: 0.93),
-                            in: RoundedRectangle(cornerRadius: 24))
-                Spacer(minLength: 70)
+                messageActions(message)
             }
         }
+    }
+
+    /// أيقونات صغيرة رمادية تحت الفقاعة كاللقطة، للنسخ
+    /// والمشاركة فقط لأنهما يعملان فعلاً؛ لا أزرار زينة.
+    private func messageActions(_ message: ChatMessage) -> some View {
+        HStack(spacing: 18) {
+            Button {
+                UIPasteboard.general.string = message.text
+            } label: {
+                Image(systemName: "doc.on.doc")
+            }
+            .accessibilityLabel("نسخ الرسالة")
+            ShareLink(item: message.text) {
+                Image(systemName: "square.and.arrow.up")
+            }
+            .accessibilityLabel("مشاركة الرسالة")
+        }
+        .font(.callout)
+        .foregroundStyle(.secondary)
+        .buttonStyle(.plain)
+        .padding(.horizontal, 10)
     }
 
     private func recordRow(_ record: ExternalRecord) -> some View {
@@ -907,13 +943,16 @@ private struct ConversationView: View {
                 Text(SheikhDirectAnswer.excerpted(
                     passage, subjectForms: [],
                     verdictPhrase: nil).text)
+                    .font(.body)
                     .foregroundStyle(.black)
                     .multilineTextAlignment(.leading)
+                    .lineSpacing(5)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(12)
-            .background(Color.white,
-                        in: RoundedRectangle(cornerRadius: 16))
+            .padding(.top, 6)
+            .overlay(alignment: .top) {
+                Divider().opacity(0.5)
+            }
         }
         .buttonStyle(.plain)
     }

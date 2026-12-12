@@ -44,6 +44,14 @@ final class QuranStore: ObservableObject {
     @Published private(set) var state: State = .notStarted
 
     private(set) var verses: [QuranVerse] = []
+    /// فهارس ذاكرة العلم للقرآن: آية بمرجعها مباشرة، وكلمة
+    /// إلى آياتها، وموضوع وحكم إلى آياتهما. تُبنى مرة عند
+    /// التحميل من النص الموثق، فلا مسح 6236 آية في كل سؤال.
+    private var verseByRef: [String: QuranVerse] = [:]
+    private var wordPostings: [String: [Int]] = [:]
+    private var topicPostings: [String: [Int]] = [:]
+    private var rulingPostings: [String: [Int]] = [:]
+    private var searchCache: [String: [DisplayPassage]] = [:]
     private var loading = false
     private var lastAttempt: Date?
 
@@ -92,6 +100,7 @@ final class QuranStore: ObservableObject {
         if let data = try? Data(contentsOf: originalURL),
            let parsed = Self.verifiedVerses(from: data) {
             verses = parsed
+            buildKnowledgeIndexes()
             state = .ready(verses: parsed.count)
             return
         }
@@ -132,10 +141,44 @@ final class QuranStore: ObservableObject {
             try data.write(to: originalURL, options: .atomic)
             writeSearchIndex(parsed)
             verses = parsed
+            buildKnowledgeIndexes()
             state = .ready(verses: parsed.count)
         } catch {
             state = .failed(error.localizedDescription)
         }
+    }
+
+    private func buildKnowledgeIndexes() {
+        verseByRef.removeAll(); wordPostings.removeAll()
+        topicPostings.removeAll(); rulingPostings.removeAll()
+        searchCache.removeAll()
+        for (index, verse) in verses.enumerated() {
+            verseByRef["\(verse.surah):\(verse.ayah)"] = verse
+            var seen: Set<String> = []
+            for word in verse.search.components(
+                separatedBy: CharacterSet.alphanumerics.inverted)
+            where word.count >= 2 && !seen.contains(word) {
+                seen.insert(word)
+                wordPostings[word, default: []].append(index)
+            }
+            for topic in SheikhKnowledge.topicIDs(in: verse.search) {
+                topicPostings[topic, default: []].append(index)
+            }
+            for ruling in SheikhKnowledge.rulingIDs(in: verse.search) {
+                rulingPostings[ruling, default: []].append(index)
+            }
+        }
+    }
+
+    /// آيات موضوع أو حكم من فهرس ذاكرة العلم مباشرة.
+    func knowledgeVerses(topic: String? = nil, ruling: String? = nil,
+                limit: Int = 5) -> [DisplayPassage] {
+        var indexes: [Int] = []
+        if let topic { indexes += topicPostings[topic] ?? [] }
+        if let ruling { indexes += rulingPostings[ruling] ?? [] }
+        var seen: Set<Int> = []
+        return indexes.filter { seen.insert($0).inserted }
+            .prefix(limit).map { Self.display(verses[$0]) }
     }
 
     /// فهرس مشتق منفصل: سورة وآية ونص مجرّد للبحث فقط،
@@ -194,9 +237,8 @@ final class QuranStore: ObservableObject {
     }
 
     func verse(surah: Int, ayah: Int) -> DisplayPassage? {
-        guard let verse = verses.first(where: {
-            $0.surah == surah && $0.ayah == ayah
-        }) else { return nil }
+        guard let verse = verseByRef["\(surah):\(ayah)"]
+        else { return nil }
         return Self.display(verse)
     }
 
@@ -211,10 +253,32 @@ final class QuranStore: ObservableObject {
         let tokens = LibraryStore.tokens(query)
             .filter { !extraStop.contains($0) }
         guard !tokens.isEmpty else { return [] }
+        let cacheKey = tokens.sorted().joined(separator: " ")
+            + "|\(limit)"
+        if let cached = searchCache[cacheKey] { return cached }
         let groups = PrivateBrain.queryGroups(tokens)
         let required = max(1, (groups.count + 1) / 2)
+        // مرشحون من فهرس الكلمات والموضوعات والأحكام فقط،
+        // لا مسح المصحف كله؛ الدرجة بعدها كما كانت.
+        var candidateIndexes: Set<Int> = []
+        for group in groups {
+            for form in group {
+                for (word, postings) in wordPostings
+                where word.contains(form) {
+                    candidateIndexes.formUnion(postings)
+                }
+            }
+        }
+        let normalizedQuery = QuranText.searchNormalized(query)
+        for topic in SheikhKnowledge.topicIDs(in: normalizedQuery) {
+            candidateIndexes.formUnion(topicPostings[topic] ?? [])
+        }
+        for ruling in SheikhKnowledge.rulingIDs(in: normalizedQuery) {
+            candidateIndexes.formUnion(rulingPostings[ruling] ?? [])
+        }
         var scored: [(Double, QuranVerse)] = []
-        for verse in verses {
+        for index in candidateIndexes {
+            let verse = verses[index]
             var matchedGroups = 0
             var hits = 0
             for group in groups {
@@ -230,8 +294,11 @@ final class QuranStore: ObservableObject {
             let coverage = Double(matchedGroups) / Double(groups.count)
             scored.append((coverage * 100 + Double(hits), verse))
         }
-        return scored.sorted { $0.0 > $1.0 }
+        let result = scored.sorted { $0.0 > $1.0 }
             .prefix(limit).map { Self.display($0.1) }
+        if searchCache.count > 96 { searchCache.removeAll() }
+        searchCache[cacheKey] = result
+        return result
     }
 
     nonisolated static func display(_ verse: QuranVerse) -> DisplayPassage {
