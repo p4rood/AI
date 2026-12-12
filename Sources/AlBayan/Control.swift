@@ -27,6 +27,8 @@ enum AppAction {
     case speak(String)
     case stopSpeaking
     case requestImport(BookCategory)
+    case requestVideoPhotos
+    case requestVideoFiles
     case requestDelete(DeleteRequest)
 }
 
@@ -121,7 +123,10 @@ struct ChatMessage: Identifiable {
                 sourceLabel: record.sourceLabel,
                 fetchedAt: record.fetchedAt,
                 publishedDate: record.publishedDate,
-                extracted: record.extracted)
+                extracted: record.extracted,
+                fullText: record.fullText.map {
+                    SheikhGuard.sanitizeHostileDisplay($0)
+                })
         }
     }
 }
@@ -137,6 +142,22 @@ final class AppModel: ObservableObject {
     @Published var messages: [ChatMessage] = []
     @Published var importing = false
     @Published var importCategory = BookCategory.trusted
+    /// مستورد ملفات واحد: PDF كتاب أو فيديو محلي، بنوعه المعلن.
+    @Published var importingVideo = false
+    @Published var importingVideoPhotos = false
+    @Published private(set) var videoProgress: Double?
+    @Published private(set) var videoStatus: String?
+    private var videoTask: Task<Void, Never>?
+    /// سياق آخر مقطع حلله أو قرأ نصه الرسمي، لمتابعة الأسئلة
+    /// عنه وعن متكلمه وطعن الناس فيه بلا إعادة رفع.
+    private(set) var lastVideo: SheikhVideoContext? = {
+        if let data = UserDefaults.standard.data(forKey: "sheikhVideo.v1"),
+           let saved = try? JSONDecoder().decode(
+            SheikhVideoContext.self, from: data) {
+            return saved
+        }
+        return nil
+    }()
     @Published var pendingDelete: DeleteRequest?
     @Published var isAnswering = false
     /// مشغل YouTube الرسمي الظاهر في المحادثة وشاشة الويب.
@@ -338,6 +359,8 @@ final class AppModel: ObservableObject {
         case .search(_, _), .speak(_): break
         case .stopSpeaking: activity = .executing("أنفذ: أوقف النطق…")
         case .requestImport: activity = .executing("أنفذ: أجهّز إضافة PDF…")
+        case .requestVideoPhotos: activity = .executing("أنفذ: أجهّز اختيار فيديو من الصور…")
+        case .requestVideoFiles: activity = .executing("أنفذ: أجهّز اختيار فيديو من الملفات…")
         case .requestDelete: activity = .executing("أنفذ: أجهّز تأكيد الحذف…")
         }
         defer {
@@ -362,6 +385,12 @@ final class AppModel: ObservableObject {
         case .stopSpeaking: voice.stopSpeaking()
         case .requestImport(let category):
             importCategory = category
+            importingVideo = false
+            importing = true
+        case .requestVideoPhotos:
+            importingVideoPhotos = true
+        case .requestVideoFiles:
+            importingVideo = true
             importing = true
         case .requestDelete(let request): pendingDelete = request
         }
@@ -396,6 +425,10 @@ final class AppModel: ObservableObject {
         pendingClarification = nil
         pendingQuiz = nil
         lastResults = []
+        lastVideo = nil
+        UserDefaults.standard.removeObject(forKey: "sheikhVideo.v1")
+        playingVideoID = nil
+        playingVideoTitle = nil
         activeKeyboardID = nil
         path = []
     }
@@ -530,6 +563,25 @@ final class AppModel: ObservableObject {
         // بسورة ورقم، لا آية مخترعة ولا من الويب.
         if SheikhUniversal.isQuranVerseRequest(normalized: value) {
             await answerQuranRequest(text, speakAnswer: speakAnswer)
+            return
+        }
+
+        // متابعة آخر مقطع: تصحيح اسم المتكلم، أو سؤال عما قال
+        // ومنهجه ورأي شيخ وطعن الناس فيه وموته، من سياقه
+        // المحفوظ وبحث موثق، بلا إعادة رفع ولا تعرف على وجه.
+        if lastVideo != nil,
+           await answerVideoFollowUp(text, normalized: value,
+                                     speakAnswer: speakAnswer) {
+            return
+        }
+
+        // أحاديث آخر الزمان: نصوصها من كتبه المحملة بمعرفات
+        // ومراجع، وأحداث الويب بمصادر وتواريخ في ذاكرة خارجية
+        // معزولة، وتمييز النص من الحدث من الاستنتاج والثقة.
+        if SheikhVideo.isEndTimes(text),
+           ["حديث", "علام", "هل", "متى", "متي", "شنو", "ما ", "تحقق"]
+            .contains(where: { value.contains($0) }) {
+            await answerEndTimes(text, speakAnswer: speakAnswer)
             return
         }
 
@@ -1007,7 +1059,7 @@ final class AppModel: ObservableObject {
                 speakAnswer: speakAnswer)
         case .capabilities:
             await replyDialogue(
-                "أقدر يا شيخ: أرد التحية وأتحاور وأتذكر آخر موضوع ومتابعاته، أبحث في القرآن وكتبك وأعرض النص بمرجعه وأقول «لم أجده في مكتبتك» إن غاب، أعلّمك درساً وأختبرك من النص، أبحث تلقائياً في الويب وأقرأ أهم المصادر لأي واقعة أو سياسة أو تاريخ أو شخص أو قانون بلا ويكيبيديا وأقارن مصادري، أفحص ادعاء «فلان يقول كذا عن الدين» فأفصل ثبوت نسبته من الويب عن الرد من القرآن وكتبك وحدها، أبحث خلف الكواليس بعدة استعلامات وأقرأ الصفحات وأتتبع روابطها المرتبطة بحدود بلا نافذة تشاهدها، أعرف زماننا من ساعة جهازك وحكامنا ونظامنا من بحث الآن بمصادر وتواريخ لا ذاكرة قديمة، أبحث عن مقطع YouTube من نتائج الويب العامة أو رابطك وأفتح مشغله الرسمي ظاهراً داخل التطبيق بعنوانه ووصفه العام فقط بلا كشط صوت أو ترجمة ولا تنزيل، وأقارن معتقد غيرك من مصادره الظاهرة ثم أرد من القرآن وكتبك وحدها وأقول من الصح بحسبها، والقرآن عندي نص Tanzil العثماني 1.1 يُنزَّل تلقائياً ويُحفظ حرفياً وأجيب الآية بسورة ورقم، لا من الويب ولا اختراعاً، وليس ملف مجمع الملك فهد 3.0 ولا خطه، أحسب وأحوّل وحدات وألخص نصاً تلصقه استخراجياً، وأنفذ أوامر داخل التطبيق. أنا أقصى عقل خاص في الكود، لا نموذج لغوي مثلي تماماً، فلا أدّعي ذلك. جرّب: «من يحكم العراق الآن» أو «نظام العراق» أو «شغل مقطع» بعنوانه أو «ماذا يعتقد كذا وما الرد من كتبي».",
+                "أقدر يا شيخ: أرد التحية وأتحاور وأتذكر آخر موضوع ومتابعاته، أبحث في القرآن وكتبك وأعرض النص بمرجعه وأقول «لم أجده في مكتبتك» إن غاب، أعلّمك درساً وأختبرك من النص، أبحث تلقائياً في الويب وأقرأ أهم المصادر لأي واقعة أو سياسة أو تاريخ أو شخص أو قانون بلا ويكيبيديا وأقارن مصادري، أفحص ادعاء «فلان يقول كذا عن الدين» فأفصل ثبوت نسبته من الويب عن الرد من القرآن وكتبك وحدها، أبحث خلف الكواليس بعدة استعلامات وأقرأ الصفحات وأتتبع روابطها المرتبطة بحدود بلا نافذة تشاهدها، أعرف زماننا من ساعة جهازك وحكامنا ونظامنا من بحث الآن بمصادر وتواريخ لا ذاكرة قديمة، أفتح رابط YouTube بمشغله الرسمي ظاهراً وأقرأ عنوانه ووصفه وفصوله العامة وأبحث تفريغاً أو نصاً رسمياً لمحاضرته خارج YouTube فإن ثبت فهمته وقيّمت ادعاءاته من كتبك وإن لم يثبت صرحت أن المتاح بياناته فقط بلا كشط صوت أو ترجمة ولا تنزيل ولا ادعاء مشاهدة، وترفع لي مقطعاً محلياً من + فأسمعه وأرى إطاراته ونصه الظاهر وأفرّغ كلامه عربياً على جهازك بخط زمني وأعرف متكلمه من اسمه لا وجهه وأبحث سيرته ومنهجه وطعن الناس فيه موثقاً وأدافع أو أنتقد بالدليل من كتبك، وأقارن معتقد غيرك من مصادره الظاهرة ثم أرد من القرآن وكتبك وحدها وأقول من الصح بحسبها، والقرآن عندي نص Tanzil العثماني 1.1 يُنزَّل تلقائياً ويُحفظ حرفياً وأجيب الآية بسورة ورقم، لا من الويب ولا اختراعاً، وليس ملف مجمع الملك فهد 3.0 ولا خطه، أحسب وأحوّل وحدات وألخص نصاً تلصقه استخراجياً، وأنفذ أوامر داخل التطبيق. أنا أقصى عقل خاص في الكود، لا نموذج لغوي مثلي تماماً، فلا أدّعي ذلك. جرّب: «من يحكم العراق الآن» أو «نظام العراق» أو «شغل مقطع» بعنوانه أو «ماذا يعتقد كذا وما الرد من كتبي».",
                 speakAnswer: speakAnswer)
         case .call:
             await replyDialogue("نعم يا شيخ، أنا أسمعك. تفضل، شنو عندك؟",
@@ -1139,12 +1191,14 @@ final class AppModel: ObservableObject {
     /// بحث ويب بمراحل ظاهرة صادقة: بحث ثم قراءة مصادر، ثم يختفي المؤشر.
     func searchExternal(_ query: String, deep: Bool = false,
                         variants: [String]? = nil,
-                        includeDomains: [String]? = nil) async -> WebSearchOutcome {
+                        includeDomains: [String]? = nil,
+                        excludeDomains: [String]? = nil) async -> WebSearchOutcome {
         activity = .searchingWeb
         defer { activity = nil }
         return await external.search(
             query, deep: deep, variants: variants,
-            includeDomains: includeDomains, onPhase: { [weak self] phase in
+            includeDomains: includeDomains,
+            excludeDomains: excludeDomains, onPhase: { [weak self] phase in
             self?.activity = phase == .reading ? .readingSources : .searchingWeb
         })
     }
@@ -1308,10 +1362,14 @@ final class AppModel: ObservableObject {
             .compactMap(Int.init)
     }
 
-    /// YouTube بحدوده: بحث عبر نتائج الويب العامة مقيداً بنطاق
-    /// YouTube أو رابط المستخدم، عنوان ووصف عام متاح فقط،
-    /// ومشغل رسمي مضمن ظاهر عند طلب التشغيل. لا كشط صوت أو
-    /// ترجمة أو تعليقات، ولا تنزيل، ولا حكم على كلام لم يُسمع.
+    /// YouTube برابط فقط وبحدوده المشروعة: مشغل رسمي ظاهر،
+    /// عنوان وقناة ووصف وفصول وروابط عامة متاحة في نتائج
+    /// البحث، ثم بحث Tavily بالعنوان الدقيق عن تفريغ أو مقال
+    /// أو صفحة رسمية للمحاضرة خارج YouTube وقراءة ما يثبت
+    /// تطابقه بمصدره؛ إن وجد النص الرسمي فهمه وقيّم ادعاءاته
+    /// من كتبه، وإن لم يوجد صرّح أن المتاح بيانات المقطع فقط
+    /// وطلب النص أو ملفاً محلياً، بلا ادعاء مشاهدة. ممنوع
+    /// تنزيل الصوت أو الترجمة أو كشطهما أو تجاوز الشروط.
     private func answerYouTube(_ request: SheikhYouTube.Request,
                                original: String,
                                speakAnswer: Bool) async {
@@ -1322,8 +1380,6 @@ final class AppModel: ObservableObject {
         var failures: [String] = []
         var videoID = linkedID
         if let linkedID {
-            // عنوان ووصف عام من نتائج البحث عن المعرف، لا من
-            // كشط صفحة المقطع ولا صوته ولا ترجمته.
             let outcome = await searchExternal(
                 "\(linkedID) youtube",
                 includeDomains: ["youtube.com", "youtu.be"])
@@ -1345,7 +1401,7 @@ final class AppModel: ObservableObject {
         let chosen = records.first {
             SheikhYouTube.videoID(from: $0.urlString) == videoID
         } ?? records.first
-        if request.play, let videoID {
+        if let videoID {
             playingVideoID = videoID
             playingVideoTitle = chosen?.title
         }
@@ -1353,66 +1409,678 @@ final class AppModel: ObservableObject {
         lastTopicReligious = false
         var lines: [String] = []
         if let chosen {
-            lines.append("يا شيخ، هذا ما وجدته في نتائج الويب العامة عن المقطع: «\(chosen.title)». الوصف العام المتاح في النتيجة مرفق بمصدره ورابطه وتاريخه.")
+            lines.append("يا شيخ، هذا ما وجدته في نتائج الويب العامة عن المقطع: «\(chosen.title)». وصفه العام المتاح مرفق بمصدره ورابطه وتاريخه.")
+            let chapters = SheikhVideo.chapters(from: chosen.snippet)
+            if !chapters.isEmpty {
+                lines.append("فصول ظاهرة في الوصف العام: \(chapters.joined(separator: "؛ ")).")
+            }
+            let links = SheikhVideo.publicLinks(from: chosen.snippet)
+            if !links.isEmpty {
+                lines.append("روابط عامة في الوصف: \(links.joined(separator: "، ")).")
+            }
         } else if linkedID != nil {
-            lines.append("يا شيخ، رابطك وصلني، لكن لم تصلني نتيجة عامة بعنوانه ووصفه، فلن أخترع عنواناً.")
+            lines.append("يا شيخ، رابطك وصلني وفتحت مشغله الرسمي، لكن لم تصلني نتيجة عامة بعنوانه ووصفه، فلن أخترع عنواناً.")
         } else {
             lines.append("يا شيخ، بحثت في نتائج YouTube العامة عبر الويب ولم أجد مقطعاً مطابقاً كافياً، ولن أخترع مقطعاً. جرّب عنواناً أدق أو الصق رابطه.")
         }
         if !failures.isEmpty {
             lines.append("تعذّر: \(failures.joined(separator: "؛ ")).")
         }
-        if request.play, videoID != nil {
-            lines.append("فتحت لك المشغل الرسمي المضمن ظاهراً داخل التطبيق، فوق مربع الكتابة. قد يحتاج التشغيل نقرتك، وبعض المقاطع يمنع صاحبها التضمين فيظهر منعه في المشغل نفسه.")
+        if videoID != nil {
+            lines.append("المشغل الرسمي ظاهر داخل التطبيق فوق مربع الكتابة؛ قد يحتاج التشغيل نقرتك، وبعض المقاطع يمنع صاحبها التضمين فيظهر منعه في المشغل نفسه.")
         }
-        lines.append("حدي صريح يا شيخ: لا نافذة مخفية تشغّل وتكشط، لم أسمع كلام المقطع، ولا أنزّل فيديو ولا صوتاً ولا ترجمة ولا أكشط تعليقات، ولا أتجاوز تسجيل دخول أو حظراً أو شروط موقع. المتاح لي عنوان ووصف عام فقط.")
-        if request.comment {
-            lines.append("وللتعليق الكامل على كلامه: الصق نصه أو ترجمته هنا أو أرفق ملفاً محلياً تملكه، فأعلق على النص نفسه وأرد من كتبك. بلا نص لا أحكم على كلام لم أسمعه، ولا أسمي شخصاً من صورة ولا أتعرف على الوجوه.")
-            // إن حمل العنوان أو الوصف ادعاء دينياً ظاهراً، فالرد
-            // من القرآن والكتب وحدها على ذلك الظاهر، لا على المقطع كله.
-            if let chosen,
-               SheikhDialogue.isReligious(
-                LibraryStore.normalized(chosen.title + " " + chosen.snippet)) {
-                let found = await store.search(
-                    chosen.title, category: .trusted,
-                    onBook: { [weak self] title in
-                        self?.activity = .searchingBook(title)
-                    })
-                activity = .verifying
-                let ranked = SheikhMind.selfCheck(
-                    SheikhMind.rank(found, query: chosen.title, cap: 3).ranked)
-                let passages = ranked.map { $0.passage }
-                lines.append(passages.isEmpty
-                    ? "وفي العنوان أو الوصف الظاهر ما يتصل بالدين، وبحثت في القرآن وكتبك فلم أجده في مكتبتك، فلن أرد من الويب."
-                    : "وفي العنوان أو الوصف الظاهر ما يتصل بالدين، فهذا رد القرآن وكتبك وحدها على الظاهر فقط، بنصه ومرجعه المرفقين:")
-                memory.remember(topic: lastTopic ?? "مقطع YouTube",
-                                sources: records.map {
-                                    "\($0.title) — \($0.urlString)" })
-                saveMemory()
-                messages.append(ChatMessage(
-                    isUser: false, text: lines.joined(separator: "\n"),
-                    passages: passages, externalRecords: records))
-                memory.recordAssistant(lines.joined(separator: "\n"))
-                saveMemory()
-                if speakAnswer {
-                    await voice.speakAndWait(
-                        String(lines.joined(separator: " ").prefix(800)))
+        lines.append("حدي صريح يا شيخ: من الرابط وحده لم أشاهد ولم أسمع، ولا أنزّل فيديو ولا صوتاً ولا ترجمة ولا أكشط تعليقات ولا أتجاوز تسجيل دخول أو حظراً أو شروط موقع؛ تنزيل الترجمة الرسمي يشترط صلاحية تعديل الفيديو وليست عندي.")
+        // نص رسمي خارج YouTube بالعنوان الدقيق والقناة/المتكلم
+        // إن ظهرا في العنوان أو الوصف.
+        var passages: [DisplayPassage] = []
+        var allRecords = records
+        if let chosen {
+            let title = chosen.title
+            let outcome = await searchExternal(
+                title, deep: true,
+                variants: ["\"\(title)\" تفريغ نص المحاضرة",
+                           "\"\(title)\" النص الكامل الموقع الرسمي",
+                           "\"\(title)\" مقال المحاضرة صفحة رسمية",
+                           title + " تفريغ"],
+                excludeDomains: ["youtube.com", "youtu.be"])
+            allRecords.append(contentsOf: outcome.records)
+            if !outcome.failures.isEmpty {
+                lines.append("تعذّر بحث النص الرسمي: \(outcome.failures.joined(separator: "؛ ")).")
+            }
+            let matched = outcome.records
+                .map { (record: $0,
+                        match: SheikhVideo.officialTextMatch(
+                            videoTitle: title, record: $0)) }
+                .filter { $0.match.strong }
+                .sorted { $0.match.score > $1.match.score }
+            if let best = matched.first,
+               let fullText = best.record.fullText {
+                lines.append("وجدت نصاً خارج YouTube يثبت تطابقه ظاهراً مع عنوان المقطع (تطابق كلمات \(Int((best.match.score * 100).rounded()))٪ ووسم تفريغ/رسمي في الصفحة): «\(best.record.title)» — \(best.record.urlString) بتاريخ \(best.record.publishedDate ?? "بلا تاريخ ظاهر"). فهمي التالي من هذا النص المقروء بمصدره، لا من مشاهدة المقطع؛ إن كان النص ناقصاً أو لغيره فصححني.")
+                var context = SheikhVideoContext(
+                    title: title,
+                    source: "نص رسمي خارج YouTube بمصدره",
+                    duration: nil,
+                    speaker: SheikhVideo.identityCandidates(
+                        title: title, artist: nil, ocr: [],
+                        transcript: fullText).first?.name,
+                    speakerEvidence: "عنوان المقطع أو نصه الرسمي",
+                    transcript: String(fullText.prefix(60_000)),
+                    events: [],
+                    claims: SheikhVideo.claims(fromText: fullText),
+                    method: SheikhVideo.methodSummary(fullText),
+                    limits: ["النص من صفحة خارجية مقروءة عبر Tavily، لا ترجمة YouTube ولا صوته؛ اكتماله بحسب مصدره."],
+                    exactPhrase: SheikhVideo.exactPhrase(fullText))
+                let candidates = SheikhVideo.identityCandidates(
+                    title: title, artist: nil, ocr: [],
+                    transcript: fullText)
+                let opinion = await videoOpinion(
+                    context: &context, candidates: candidates)
+                saveVideoContext(context)
+                lines.append(contentsOf: opinion.lines.dropFirst())
+                passages = opinion.passages
+                allRecords.append(contentsOf: opinion.records)
+            } else {
+                lines.append("بحثت بالعنوان الدقيق عن تفريغ أو مقال أو صفحة رسمية للمحاضرة خارج YouTube وقرأت ما رجع، فلم يثبت عندي نص رسمي مطابق؛ المتاح لي بيانات المقطع العامة فقط، ولن أدعي أني شاهدته أو سمعته أو تعلمت محاضرته. للفهم الكامل الصق نصه هنا، أو ارفع المقطع ملفاً محلياً من زر + (صور أو ملفات) فأسمعه وأرى إطاراته ونصه على جهازك وأفهمه وأبحث متكلمه.")
+                if chosen.snippet.count >= 80,
+                   SheikhDialogue.isReligious(
+                    LibraryStore.normalized(chosen.title + " " + chosen.snippet)) {
+                    let found = await store.search(
+                        chosen.title, category: .trusted,
+                        onBook: { [weak self] title in
+                            self?.activity = .searchingBook(title)
+                        })
+                    activity = .verifying
+                    let ranked = SheikhMind.selfCheck(
+                        SheikhMind.rank(found, query: chosen.title,
+                                        cap: 3).ranked)
+                    passages = ranked.map { $0.passage }
+                    lines.append(passages.isEmpty
+                        ? "وفي العنوان أو الوصف الظاهر ما يتصل بالدين، وبحثت في القرآن وكتبك فلم أجده في مكتبتك، فلن أرد من الويب."
+                        : "وفي العنوان أو الوصف الظاهر ما يتصل بالدين، فهذا رد القرآن وكتبك وحدها على الظاهر فقط، بنصه ومرجعه المرفقين، لا على المقطع كله:")
                 }
-                return
             }
         }
         memory.remember(topic: lastTopic ?? "مقطع YouTube",
-                        sources: records.map {
-                            "\($0.title) — \($0.urlString)" })
+                        sources: allRecords.map {
+                            "\($0.title) — \($0.urlString)"
+                        } + passages.map {
+                            "\($0.bookTitle) — \($0.locator)"
+                        })
+        saveMemory()
+        let reviewed = SheikhDoctrineGuard.review(
+            question: original,
+            generated: lines.joined(separator: "\n"),
+            evidence: passages,
+            externalTexts: allRecords.map {
+                $0.title + " " + $0.snippet
+            })
+        messages.append(ChatMessage(
+            isUser: false, text: reviewed.text,
+            passages: Array(passages.prefix(2)),
+            morePassages: Array(passages.dropFirst(2)),
+            externalRecords: allRecords))
+        memory.recordAssistant(reviewed.text)
+        saveMemory()
+        if speakAnswer {
+            await voice.speakAndWait(
+                String(reviewed.text.prefix(800)))
+        }
+    }
+
+    // MARK: فيديو محلي ومتكلمه وطعن الناس فيه وآخر الزمان
+
+    private func saveVideoContext(_ context: SheikhVideoContext) {
+        lastVideo = context
+        if let data = try? JSONEncoder().encode(context) {
+            UserDefaults.standard.set(data, forKey: "sheikhVideo.v1")
+        }
+    }
+
+    func noteVideoImportFailure(_ error: Error) {
+        note("تعذر جلب المقطع من جهازك يا شيخ: \(error.localizedDescription) لم أشاهده ولم أسمعه؛ جرّب ملفاً آخر أو من الملفات.")
+    }
+
+    func cancelVideoAnalysis() {
+        videoTask?.cancel()
+        videoStatus = "ألغي تحليل المقطع…"
+    }
+
+    /// فيديو من الصور أو الملفات: تحليل على الجهاز بتقدم
+    /// وإلغاء، ثم رأي من كتبه وبحث متكلم موثق. الملف المؤقت
+    /// يُحذف، ولا يخرج الصوت أو الصورة من الجهاز للتحليل.
+    func analyzeLocalVideo(_ url: URL) {
+        guard videoTask == nil else {
+            note("تحليل مقطع جارٍ يا شيخ؛ ألغه أو انتظر اكتماله، ولن أبدأ تحليلين معاً يثقلان الجهاز.")
+            try? FileManager.default.removeItem(at: url)
+            return
+        }
+        messages.append(ChatMessage(
+            isUser: true,
+            text: "رفعت مقطعاً محلياً: \(url.lastPathComponent)"))
+        videoProgress = 0
+        videoStatus = "أبدأ تحليل المقطع على جهازك…"
+        isAnswering = true
+        videoTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                self.videoTask = nil
+                self.videoProgress = nil
+                self.videoStatus = nil
+                self.isAnswering = false
+                self.activity = nil
+                try? FileManager.default.removeItem(at: url)
+            }
+            do {
+                let analysis = try await SheikhVideo.analyze(
+                    url: url) { [weak self] fraction, label in
+                    self?.videoProgress = fraction
+                    self?.videoStatus = label
+                    self?.activity = .executing(label)
+                }
+                var context = analysis.context
+                self.saveVideoContext(context)
+                let opinion = await self.videoOpinion(
+                    context: &context,
+                    candidates: analysis.identityCandidates)
+                self.saveVideoContext(context)
+                self.lastTopic = context.speaker ?? context.title
+                self.lastTopicReligious = true
+                self.memory.remember(
+                    topic: self.lastTopic ?? context.title,
+                    sources: opinion.records.map {
+                        "\($0.title) — \($0.urlString)"
+                    } + opinion.passages.map {
+                        "\($0.bookTitle) — \($0.locator)"
+                    })
+                self.saveMemory()
+                let reviewed = SheikhDoctrineGuard.review(
+                    question: context.title,
+                    generated: opinion.lines.joined(separator: "\n"),
+                    evidence: opinion.passages,
+                    externalTexts: opinion.records.map {
+                        $0.title + " " + $0.snippet
+                    })
+                self.messages.append(ChatMessage(
+                    isUser: false, text: reviewed.text,
+                    passages: Array(opinion.passages.prefix(2)),
+                    morePassages: Array(opinion.passages.dropFirst(2)),
+                    externalRecords: opinion.records))
+                self.memory.recordAssistant(reviewed.text)
+                self.saveMemory()
+            } catch is CancellationError {
+                self.note("ألغيت تحليل المقطع بأمرك يا شيخ، وحذفت نسخته المؤقتة. كتبك وذاكرتك لم تتغيرا.")
+            } catch {
+                self.note("تعذر تحليل المقطع يا شيخ: \(error.localizedDescription) لن أدعي أني شاهدته أو سمعته.")
+            }
+        }
+    }
+
+    private struct VideoOpinion {
+        var lines: [String] = []
+        var passages: [DisplayPassage] = []
+        var records: [ExternalRecord] = []
+        var contradiction = false
+    }
+
+    /// رأي شيخ في مقطع: ما قاله فعلاً بخط زمني، منهجه بعدّ
+    /// إشاراته، ادعاءاته واحداً واحداً بقياسها إلى كتبه،
+    /// ومتكلمه بسيرة موثقة إن ثبت اسمه. ما وافق كتبه دافع عنه
+    /// بالدليل، وما خالفها انتقده بالدليل بلا سب أو تشهير،
+    /// في حدود المقطع وما ثبت لا تزكية مطلقة من مقطع واحد.
+    private func videoOpinion(
+        context: inout SheikhVideoContext,
+        candidates: [(name: String, evidence: String)]
+    ) async -> VideoOpinion {
+        var opinion = VideoOpinion()
+        var lines: [String] = []
+        let durationText = context.duration.map {
+            " مدته \(SheikhVideo.stamp($0))."
+        } ?? ""
+        lines.append("يا شيخ، هذا فهمي للمقطع «\(context.title)» من \(context.source).\(durationText) حللته على جهازك: إطارات عند تغير المشهد ونص ظاهر ومشهد وأصوات وكلام مفرغ بتوقيتات، بلا نموذج رؤية خارجي ولا تعرف على وجه. أنا كود خاص قد يخطئ في التفريغ والقراءة، فالثقة بجانب كل حدث، وما لم يثبت أقوله لم يثبت.")
+        if !context.events.isEmpty {
+            lines.append("الخط الزمني المدمج صوتاً وصورة ونصاً (مختصر، والكامل في سياق المقطع لأسئلتك):")
+            for event in context.events.prefix(16) {
+                let confidence = event.confidence.map {
+                    " [ثقة \(Int(($0 * 100).rounded()))٪]"
+                } ?? ""
+                lines.append("• \(event.stamp) \(event.kind): \(String(event.text.prefix(220)))\(confidence)")
+            }
+        }
+        lines.append("منهج المتكلم: \(context.method)")
+        if context.claims.isEmpty {
+            lines.append("ادعاءاته: لم أستخرج ادعاءً واضحاً من كلامه المفرغ أو نصه، فلن أنسب إليه قولاً لم يثبت عندي.")
+        } else {
+            lines.append("ادعاءاته كما قالها فعلاً، وقياس كل ادعاء ديني إلى القرآن وكتبك وحدها:")
+            for (index, claim) in context.claims.enumerated() {
+                let stamp = claim.time.map {
+                    " عند \(SheikhVideo.stamp($0))"
+                } ?? ""
+                lines.append("\(index + 1).\(stamp) قال: «\(claim.text)»")
+                if claim.religious {
+                    let keywords = SheikhMind.keywords(
+                        from: claim.text, limit: 7).joined(separator: " ")
+                    let found = await store.search(
+                        keywords.isEmpty ? claim.text : keywords,
+                        category: .trusted,
+                        onBook: { [weak self] title in
+                            self?.activity = .searchingBook(title)
+                        })
+                    let ranked = SheikhMind.selfCheck(
+                        SheikhMind.rank(found, query: claim.text,
+                                        cap: 3).ranked)
+                    let passages = ranked.map { $0.passage }
+                    for passage in passages
+                    where !opinion.passages.contains(
+                        where: { $0.id == passage.id }) {
+                        opinion.passages.append(passage)
+                    }
+                    let measure = SheikhDoctrineGuard.measure(
+                        claim: claim.text, evidence: passages)
+                    if measure.hasPrefix("خالفت") {
+                        opinion.contradiction = true
+                        lines.append("رأيي بالدليل: أنتقد هذا القول لأنه \(measure) النص المرفق حرفي بمرجعه، بلا سب ولا تشهير بصاحبه.")
+                    } else if measure.hasPrefix("وافقت") {
+                        lines.append("رأيي بالدليل: أدافع عن هذا القول في حدوده لأنه \(measure)")
+                    } else {
+                        lines.append("رأيي: \(measure) لا أزكي ولا أذم بلا سجل.")
+                    }
+                } else {
+                    lines.append("رأيي: ادعاء واقعي لا ديني؛ فحصه من مصادر موثقة بتاريخ ورابط، لا من كتبك ولا من رأيي.")
+                }
+            }
+        }
+        if SheikhVideo.isEndTimes(context.transcript) {
+            lines.append("في كلامه آخر الزمان: نص الحديث من كتبك المحملة بمرجعه وحده، والحدث الخارجي بمصدره وتاريخه، واستنتاج التطبيق ثالث منفصل بثقته؛ لا أجزم بتحقق علامة لمجرد تشابه. اسألني «أحاديث آخر الزمان وهل تحققت» أفصلها لك.")
+        }
+        // هوية المتكلم: اسم ثابت أو مرشحون أو عبارة دقيقة.
+        if let speaker = context.speaker, candidates.count <= 1 {
+            lines.append("المتكلم: \(speaker) — دليل الاسم: \(context.speakerEvidence ?? "غير مذكور")، لا وجه ولا شكل.")
+            let research = await researchSpeaker(
+                name: speaker, contradiction: opinion.contradiction)
+            lines.append(contentsOf: research.lines)
+            opinion.records.append(contentsOf: research.records)
+            for passage in research.passages
+            where !opinion.passages.contains(where: { $0.id == passage.id }) {
+                opinion.passages.append(passage)
+            }
+        } else if candidates.count > 1 {
+            lines.append("المتكلم لم يثبت: تعددت الأسماء في المقطع (\(candidates.map { "\($0.name) [\($0.evidence)]" }.joined(separator: "؛ ")))، ولن أختار أقرب شكل أو أخمن. قل لي «المتكلم اسمه كذا» أبحث عنه موثقاً.")
+            context.speaker = nil
+            context.speakerEvidence = nil
+        } else if let phrase = context.exactPhrase {
+            let outcome = await searchExternal(
+                "\"\(phrase)\"", deep: true,
+                variants: ["\"\(phrase)\"",
+                           "\"\(phrase)\" محاضرة",
+                           context.title + " محاضرة"])
+            opinion.records.append(contentsOf: outcome.records)
+            var names: [(name: String, evidence: String)] = []
+            for record in outcome.records {
+                for candidate in SheikhVideo.identityCandidates(
+                    title: record.title, artist: nil, ocr: [],
+                    transcript: record.snippet)
+                where !names.contains(where: {
+                    LibraryStore.normalized($0.name)
+                        == LibraryStore.normalized(candidate.name)
+                }) {
+                    names.append(candidate)
+                }
+            }
+            if names.count == 1 {
+                lines.append("المتكلم لم يثبت بعد: بحثت عبارته الدقيقة «\(phrase)» فظهر مرشح واحد \(names[0].name) في نتائج عامة مرفقة، وهذا ترشيح لا جزم. أكّده لي بقولك «المتكلم اسمه كذا» أو صححه، فأبحث سيرته ومنهجه موثقاً.")
+            } else {
+                lines.append("المتكلم لم يثبت: بحثت عبارته الدقيقة «\(phrase)» وعنوان المقطع في الويب ونتائج YouTube العامة، فلم يثبت اسم واحد بمصدر موثق\(names.isEmpty ? "" : " وتعدد المرشحون: \(names.map(\.name).joined(separator: "، "))"). لن أتعرف على وجهه ولا أخمن؛ قل لي اسمه إن عرفته.")
+            }
+        } else {
+            lines.append("المتكلم لم يثبت: لا اسم في كلامه أو النص الظاهر أو بيانات المقطع، ولا عبارة دقيقة كافية للبحث. لن أتعرف على وجهه؛ قل لي «المتكلم اسمه كذا» إن عرفته.")
+        }
+        for limit in context.limits {
+            lines.append("حدّ صريح: \(limit)")
+        }
+        lines.append("هذا رأيي في حدود هذا المقطع وما ثبت من مصادره، لا تزكية مطلقة للرجل من مقطع واحد ولا ذم مطلق. اسألني «شنو قال عند كذا» أو «الناس تطعن فيه» أو صحح اسم المتكلم.")
+        opinion.lines = lines
+        return opinion
+    }
+
+    /// سيرة المتكلم ومنهجه وحاله حياً أو ميتاً: مصادره الرسمية
+    /// أولاً ثم موثوقة مستقلة، بتواريخ وروابط مرفقة، وذاكرة
+    /// خارجية معزولة. الترحم والشهادة ببوابة صارمة.
+    private func researchSpeaker(
+        name: String, contradiction: Bool
+    ) async -> VideoOpinion {
+        var opinion = VideoOpinion()
+        let outcome = await searchExternal(
+            name, deep: true,
+            variants: ["\(name) الموقع الرسمي سيرة منهج",
+                       "\(name) سيرة ذاتية كتب محاضرات مصدر رسمي",
+                       "\(name) منهجه عقيدته مصدر موثق",
+                       "\(name) توفي وفاة قتل استشهد خبر موثق",
+                       name])
+        opinion.records = outcome.records
+        var lines: [String] = []
+        let ordered = outcome.records.sorted {
+            (SheikhDoctrineGuard.sourceClass(of: $0).hasPrefix("رسمي") ? 0 : 1)
+                < (SheikhDoctrineGuard.sourceClass(of: $1).hasPrefix("رسمي") ? 0 : 1)
+        }
+        if ordered.isEmpty {
+            lines.append("سيرته ومنهجه: بحثت مصادره الرسمية ثم المستقلة ولم ترجع نتيجة كافية\(outcome.failures.isEmpty ? "" : " (\(outcome.failures.joined(separator: "؛ ")))")، فلن أخترع سيرة ولا أزكي ولا أذم.")
+        } else {
+            lines.append("سيرته ومنهجه من مصادره الرسمية أولاً ثم المستقلة، كل نقطة منسوبة لمصدرها وتاريخها ورابطها المرفق، لا أتبناها ديناً:")
+            var shown = 0
+            for record in ordered where shown < 4 {
+                let sentence = SheikhVideo.sentences(
+                    from: record.snippet).first {
+                        $0.count >= 35 && $0.count <= 340
+                    } ?? String(record.snippet.prefix(240))
+                guard sentence.count >= 25 else { continue }
+                let date = record.publishedDate ?? "بلا تاريخ نشر ظاهر"
+                lines.append("• [\(SheikhDoctrineGuard.sourceClass(of: record))؛ \(date)] «\(sentence)» — \(record.title)")
+                SheikhExternalMemory.shared.remember(
+                    subject: name, predicate: "سيرة ومنهج",
+                    value: sentence, record: record)
+                shown += 1
+            }
+            if shown == 0 {
+                lines.append("• النتائج عناوين بلا جمل كافية؛ انظر روابطها المرفقة، ولن ألخص ما لم أقرأه.")
+            }
+        }
+        // بوابة الموت والشهادة: قتل ثابت وسياق وسجل كتب.
+        let mayBeKilled = outcome.records.contains {
+            let text = LibraryStore.normalized($0.title + " " + $0.snippet)
+            return ["قتل", "استشهد", "اغتيل"].contains {
+                text.contains($0)
+            }
+        }
+        var bookEvidence: [DisplayPassage] = []
+        if mayBeKilled {
+            let found = await store.search(
+                "الشهيد قتل في سبيل الله", category: .trusted,
+                onBook: { [weak self] title in
+                    self?.activity = .searchingBook(title)
+                })
+            bookEvidence = SheikhMind.selfCheck(
+                SheikhMind.rank(found, query: "الشهيد قتل في سبيل الله",
+                                cap: 3).ranked).map { $0.passage }
+            opinion.passages = bookEvidence
+        }
+        switch SheikhVideo.deathGate(
+            name: name, records: outcome.records,
+            bookEvidence: bookEvidence,
+            hasContradiction: contradiction) {
+        case .killedMatchingBooks:
+            lines.append("ثبت في المصادر المرفقة قتله في سياق يطابق وصف الشهيد في كتبك المرفقة بنصها ومرجعها، ولم يثبت في هذا المقطع ادعاء مخالف لها: نحسبه شهيداً، تقبله الله. لا أجزم بما عند الله، ولا أعتمد لقباً إعلامياً وحده، ولا أمجد قتل مدنيين أو عنفاً يخالف كتبك.")
+        case .dead:
+            lines.append("ثبت موته في مصدر مرفق يسميه، ولم يثبت عندي قتل بسياق يطابق وصف الشهيد في كتبك أو ثبت خلاف في المقطع: رحمه الله. لا أجزم بما عند الله.")
+        case .unproven:
+            lines.append("حاله حياً أو ميتاً لم يثبت عندي بمصدر يسميه صراحة، فلا أقول رحمه الله ولا شهيداً بلقب إعلامي أو إشاعة.")
+        }
+        opinion.lines = lines
+        return opinion
+    }
+
+    /// طعن الناس فيه: فحص الطعن بمصادره، الثابت والكاذب وغير
+    /// المثبت، وخطأ الطاعن إن ثبت، بلا تشهير ولا تكرار سب.
+    private func answerSpeakerAttacks(
+        context: SheikhVideoContext, original: String,
+        speakAnswer: Bool
+    ) async {
+        guard let name = context.speaker else {
+            note("المتكلم لم يثبت اسمه بعد يا شيخ، فلا أفحص طعناً في مجهول. قل لي «المتكلم اسمه كذا» أولاً.")
+            return
+        }
+        isAnswering = true
+        defer { isAnswering = false; activity = nil }
+        let outcome = await searchExternal(
+            name + " طعن اتهام", deep: true,
+            variants: ["\(name) اتهام طعن تحقق مصدر",
+                       "\(name) رد رسمي على اتهام نفي",
+                       "\(name) انتقاد موثق مصدر مستقل",
+                       "\(name) إشاعة كذب تحقق"])
+        var lines = ["يا شيخ، فحصت طعن الناس في \(name) بمصادره، لا أصدق طاعناً ولا مدافعاً بلا مصدر، ولا أكرر سباً:"]
+        var shown = 0
+        for record in outcome.records where shown < 5 {
+            for sentence in SheikhVideo.sentences(from: record.snippet)
+            where sentence.count >= 35 && sentence.count <= 340 {
+                let value = LibraryStore.normalized(sentence)
+                guard ["اتهام", "طعن", "يزعم", "اشاعه", "إشاعة",
+                       "نفي", "نفى", "كذب", "رد رسمي", "انتقاد"]
+                    .contains(where: {
+                        value.contains(LibraryStore.normalized($0))
+                    }) else { continue }
+                let verdict: String
+                if ["نفي رسمي", "نفى رسميا", "ثبت كذب", "لا اساس له",
+                    "لا أساس له", "اشاعه كاذبه"]
+                    .contains(where: {
+                        value.contains(LibraryStore.normalized($0))
+                    }) {
+                    verdict = "كاذب أو منفي رسمياً بحسب هذا المصدر، وخطأ الطاعن ثابت بهذا القدر"
+                } else if ["اعترف", "ثبت قضائيا", "ادين", "أدين",
+                           "حكم قضائي"]
+                    .contains(where: {
+                        value.contains(LibraryStore.normalized($0))
+                    }) {
+                    verdict = "ثابت بحسب هذا المصدر الرسمي/القضائي"
+                } else {
+                    verdict = "غير مثبت عندي؛ ادعاء منسوب لمصدره لا أتبناه"
+                }
+                let date = record.publishedDate ?? "بلا تاريخ ظاهر"
+                lines.append("• [\(verdict)؛ \(date)] «\(sentence)» — \(record.title)")
+                SheikhExternalMemory.shared.remember(
+                    subject: name, predicate: "طعن مفحوص",
+                    value: verdict + ": " + sentence, record: record)
+                shown += 1
+                break
+            }
+        }
+        if shown == 0 {
+            lines.append("لم أجد طعناً محدداً بجملة منسوبة لمصدرها في ما قرأته\(outcome.failures.isEmpty ? "" : " (\(outcome.failures.joined(separator: "؛ ")))")، فلا أثبت طعناً ولا أنفيه عن كل الناس؛ حدّد لي الطعن بعينه أفحصه.")
+        }
+        lines.append("حكمي الديني على أي قول ثبت عنه يبقى من القرآن وكتبك وحدها بنصها ومرجعها، لا من الطاعن ولا المدافع. وإن ثبت خطأ الطاعن قلته، وإن ثبت الحق على المتكلم قلته، بلا مجاملة.")
+        memory.remember(topic: name, sources: outcome.records.map {
+            "\($0.title) — \($0.urlString)"
+        })
         saveMemory()
         messages.append(ChatMessage(
             isUser: false, text: lines.joined(separator: "\n"),
-            externalRecords: records))
+            externalRecords: outcome.records))
         memory.recordAssistant(lines.joined(separator: "\n"))
         saveMemory()
         if speakAnswer {
             await voice.speakAndWait(
                 String(lines.joined(separator: " ").prefix(800)))
+        }
+    }
+
+    /// متابعة سياق المقطع. تعيد true إن عالجت الرسالة.
+    private func answerVideoFollowUp(
+        _ text: String, normalized value: String,
+        speakAnswer: Bool
+    ) async -> Bool {
+        guard var context = lastVideo else { return false }
+        // تصحيح اسم المتكلم من المستخدم نفسه.
+        let nameMarkers = ["المتكلم اسمه", "المتحدث اسمه", "اسمه هو",
+                           "هذا الشيخ", "هذا هو الشيخ", "هو الشيخ"]
+        if let marker = nameMarkers.first(where: {
+            value.contains(LibraryStore.normalized($0))
+        }), SheikhDialogue.words(value).count <= 9 {
+            var name = text
+            if let range = name.range(of: marker) {
+                name = String(name[range.upperBound...])
+            }
+            name = name.trimmingCharacters(
+                in: CharacterSet.whitespaces.union(
+                    CharacterSet(charactersIn: "«»\"'،.:؛؟?!")))
+            guard name.split(separator: " ").count >= 2 else {
+                return false
+            }
+            context.speaker = name
+            context.speakerEvidence = "أخبرتني أنت باسمه"
+            saveVideoContext(context)
+            neural.learnCorrection(
+                text: "المتكلم في المقطع " + name,
+                intent: .person, topic: .personFact)
+            memory.corrections.append("متكلم المقطع: \(name)")
+            saveMemory()
+            isAnswering = true
+            defer { isAnswering = false; activity = nil }
+            let opinion = await videoOpinion(
+                context: &context,
+                candidates: [(name, "أخبرتني أنت باسمه")])
+            saveVideoContext(context)
+            let reviewed = SheikhDoctrineGuard.review(
+                question: text,
+                generated: (["تمام يا شيخ، سجلت تصحيحك: المتكلم \(name)، وتعلمته النواة تصحيحاً صريحاً منك لا من وجهه."]
+                    + opinion.lines).joined(separator: "\n"),
+                evidence: opinion.passages,
+                externalTexts: opinion.records.map {
+                    $0.title + " " + $0.snippet
+                })
+            messages.append(ChatMessage(
+                isUser: false, text: reviewed.text,
+                passages: Array(opinion.passages.prefix(2)),
+                morePassages: Array(opinion.passages.dropFirst(2)),
+                externalRecords: opinion.records))
+            memory.recordAssistant(reviewed.text)
+            saveMemory()
+            if speakAnswer {
+                await voice.speakAndWait(
+                    String(reviewed.text.prefix(800)))
+            }
+            return true
+        }
+        let aboutVideo = ["المقطع", "المتكلم", "المتحدث", "شنو قال",
+                          "ماذا قال", "لخصه", "رايك فيه", "رأيك فيه",
+                          "منهجه", "منهج المتكلم"]
+            .contains { value.contains(LibraryStore.normalized($0)) }
+        let aboutAttacks = ["طعن", "يطعن", "يتهمه", "اتهام الناس",
+                            "الناس تقول عنه", "شنو يقولون عنه"]
+            .contains { value.contains(LibraryStore.normalized($0)) }
+        let aboutDeath = ["هل مات", "هل هو ميت", "هل قتل",
+                          "شهيد", "رحمه الله"]
+            .contains { value.contains(LibraryStore.normalized($0)) }
+        guard aboutVideo || aboutAttacks || aboutDeath else {
+            return false
+        }
+        if aboutAttacks {
+            await answerSpeakerAttacks(
+                context: context, original: text,
+                speakAnswer: speakAnswer)
+            return true
+        }
+        isAnswering = true
+        defer { isAnswering = false; activity = nil }
+        if aboutDeath, let name = context.speaker {
+            let research = await researchSpeaker(
+                name: name, contradiction: false)
+            messages.append(ChatMessage(
+                isUser: false,
+                text: research.lines.joined(separator: "\n"),
+                passages: research.passages,
+                externalRecords: research.records))
+            memory.recordAssistant(
+                research.lines.joined(separator: "\n"))
+            saveMemory()
+            return true
+        }
+        let opinion = await videoOpinion(
+            context: &context,
+            candidates: context.speaker.map {
+                [($0, context.speakerEvidence ?? "سياق المقطع")]
+            } ?? [])
+        saveVideoContext(context)
+        let reviewed = SheikhDoctrineGuard.review(
+            question: text,
+            generated: opinion.lines.joined(separator: "\n"),
+            evidence: opinion.passages,
+            externalTexts: opinion.records.map {
+                $0.title + " " + $0.snippet
+            })
+        messages.append(ChatMessage(
+            isUser: false, text: reviewed.text,
+            passages: Array(opinion.passages.prefix(2)),
+            morePassages: Array(opinion.passages.dropFirst(2)),
+            externalRecords: opinion.records))
+        memory.recordAssistant(reviewed.text)
+        saveMemory()
+        if speakAnswer {
+            await voice.speakAndWait(String(reviewed.text.prefix(800)))
+        }
+        return true
+    }
+
+    /// آخر الزمان بفصل صارم: نص الحديث من كتبه، حدث الويب
+    /// بمصدره وتاريخه في ذاكرة خارجية، واستنتاج التطبيق
+    /// بثقته. لا جزم بتحقق علامة لمجرد تشابه.
+    private func answerEndTimes(_ original: String,
+                                speakAnswer: Bool) async {
+        lastTopic = original
+        lastTopicReligious = true
+        isAnswering = true
+        defer { isAnswering = false; activity = nil }
+        let queries = [original,
+                       "علامات الساعة أشراطها حديث",
+                       "المهدي الدجال حديث آخر الزمان",
+                       "الفتن آخر الزمان حديث"]
+        var passages: [DisplayPassage] = []
+        for query in queries {
+            let found = await store.search(
+                query, category: .trusted,
+                onBook: { [weak self] title in
+                    self?.activity = .searchingBook(title)
+                })
+            for passage in found
+            where !passages.contains(where: { $0.id == passage.id }) {
+                passages.append(passage)
+            }
+        }
+        let ranked = SheikhMind.selfCheck(
+            SheikhMind.rank(passages, query: original, cap: 6).ranked)
+        passages = ranked.map { $0.passage }
+        let outcome = await searchExternal(
+            original, deep: true,
+            variants: [original + " حدث موثق تاريخ مصدر رسمي",
+                       original + " آخر الأخبار مصدر موثق",
+                       original + " تحقق إشاعة"])
+        for record in outcome.records.prefix(4) {
+            SheikhExternalMemory.shared.remember(
+                subject: "أحداث آخر الزمان", predicate: original,
+                value: String(record.snippet.prefix(300)),
+                record: record, validDays: 30)
+        }
+        var lines = ["يا شيخ، أفصل لك ثلاثة أشياء لا أخلطها:"]
+        lines.append(passages.isEmpty
+            ? "أولاً — نص الحديث من كتبك: لم أجده في مكتبتك لهذا السؤال، فلن آخذ حديثاً من الويب ولا أخترع علامة."
+            : "أولاً — نصوص كتبك المحملة وحدها بمعرفاتها ومراجعها المرفقة، حرفية كما هي، وهي الدليل لا كلامي:")
+        for passage in passages {
+            lines.append("• \(passage.bookTitle) — \(passage.locator) [\(passage.id)]\(passage.provisional ? " (نص مؤقت غير مدقق)" : "")")
+        }
+        lines.append(outcome.records.isEmpty
+            ? "ثانياً — أحداث الويب: لم ترجع نتيجة موثقة كافية\(outcome.failures.isEmpty ? "" : " (\(outcome.failures.joined(separator: "؛ ")))")، فلا حدث ثابت عندي."
+            : "ثانياً — أحداث الويب بمصادرها وتواريخها وروابطها المرفقة، في ذاكرة خارجية معزولة لا تدخل كتبك:")
+        for record in outcome.records.prefix(4) {
+            lines.append("• [\(record.publishedDate ?? "بلا تاريخ ظاهر")] \(record.title): \(String(record.snippet.prefix(220)))")
+        }
+        lines.append("ثالثاً — استنتاج التطبيق وثقته: تشابه حدث مع لفظ علامة لا يثبت تحققها؛ الثقة منخفضة ما لم يطابق الحدث الثابت وصف النص بقيوده كلها، ولا أجزم بتحقق علامة ولا بزمنها، ولا أبني حكماً على إشاعة. ما وافق كتبك قلته بدليله، وما خالفها بقي الحكم من كتبك، وما غاب دليله قلت لم أجده في مكتبتك.")
+        let reviewed = SheikhDoctrineGuard.review(
+            question: original,
+            generated: lines.joined(separator: "\n"),
+            evidence: passages,
+            externalTexts: outcome.records.map {
+                $0.title + " " + $0.snippet
+            })
+        memory.remember(topic: original, sources: outcome.records.map {
+            "\($0.title) — \($0.urlString)"
+        } + passages.map { "\($0.bookTitle) — \($0.locator)" })
+        saveMemory()
+        messages.append(ChatMessage(
+            isUser: false, text: reviewed.text,
+            passages: Array(passages.prefix(2)),
+            morePassages: Array(passages.dropFirst(2)),
+            externalRecords: outcome.records))
+        memory.recordAssistant(reviewed.text)
+        saveMemory()
+        if speakAnswer {
+            await voice.speakAndWait(String(reviewed.text.prefix(900)))
         }
     }
 

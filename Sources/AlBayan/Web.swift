@@ -29,6 +29,9 @@ struct ExternalRecord: Codable, Identifiable, Hashable {
     // اختيارية لتوافق سجلات محفوظة قبل Tavily.
     var publishedDate: String?
     var extracted: Bool?
+    /// نص الصفحة المقروءة للجلسة فقط (محاضرة رسمية خارج
+    /// YouTube مثلاً)؛ لا يُحفظ في المخزن الدائم.
+    var fullText: String?
 
     var url: URL? { URL(string: urlString) }
 }
@@ -265,6 +268,7 @@ final class ExternalStore: ObservableObject {
     func search(_ query: String, deep: Bool = false,
                 variants customVariants: [String]? = nil,
                 includeDomains: [String]? = nil,
+                excludeDomains: [String]? = nil,
                 onPhase: (@MainActor (ExternalPhase) -> Void)? = nil) async -> WebSearchOutcome {
         isSearching = true
         defer { isSearching = false }
@@ -286,7 +290,8 @@ final class ExternalStore: ObservableObject {
                 "Tavily بحثاً \(offset + 1)/\(queries.count): «\(variant)»")
             do {
                 allHits += try await tavilySearch(
-                    variant, includeDomains: includeDomains)
+                    variant, includeDomains: includeDomains,
+                    excludeDomains: excludeDomains)
             } catch {
                 outcome.failures.append(
                     "Tavily بحثاً «\(variant)»: \(error.localizedDescription)")
@@ -339,7 +344,8 @@ final class ExternalStore: ObservableObject {
                 snippet: snippet, urlString: hit.url,
                 sourceLabel: page == nil ? "Tavily — مقتطف بحث" : "Tavily — صفحة مقروءة",
                 fetchedAt: Date(), publishedDate: hit.publishedDate,
-                extracted: page != nil)
+                extracted: page != nil,
+                fullText: page.map { String($0.prefix(60_000)) })
         }
 
         // تتبع روابط ذات صلة بحدود: حتى رابطان ظاهران في نص
@@ -376,7 +382,8 @@ final class ExternalStore: ObservableObject {
                             urlString: item.url,
                             sourceLabel: "Tavily — رابط مرتبط من «\(item.from)»",
                             fetchedAt: Date(), publishedDate: nil,
-                            extracted: true))
+                            extracted: true,
+                            fullText: String(page.prefix(60_000))))
                     }
                 } catch {
                     outcome.failures.append(
@@ -448,7 +455,7 @@ final class ExternalStore: ObservableObject {
         let includeAnswer = false
         let includeRawContent = false
         let includeImages = false
-        let excludeDomains = ["wikipedia.org", "wikidata.org",
+        var excludeDomains = ["wikipedia.org", "wikidata.org",
                               "ar.wikipedia.org", "en.wikipedia.org",
                               "www.wikidata.org"]
         enum CodingKeys: String, CodingKey {
@@ -516,9 +523,13 @@ final class ExternalStore: ObservableObject {
     }
 
     private func tavilySearch(_ query: String,
-                              includeDomains: [String]? = nil) async throws -> [TavilyHit] {
+                              includeDomains: [String]? = nil,
+                              excludeDomains: [String]? = nil) async throws -> [TavilyHit] {
         var request = SearchRequest(query: query)
         request.includeDomains = includeDomains
+        if let excludeDomains {
+            request.excludeDomains += excludeDomains
+        }
         let response: SearchResponse = try await tavilyPost(
             path: "/search", body: request)
         return (response.results ?? []).map {
@@ -687,7 +698,11 @@ enum SheikhYouTube {
             .contains { value.contains(LibraryStore.normalized($0)) }
         let commentVerb = ["علق علي", "علق على", "تعليقك علي",
                            "رد علي المقطع", "رد على المقطع",
-                           "شنو رايك بالمقطع", "ما رايك بالمقطع"]
+                           "شنو رايك بالمقطع", "ما رايك بالمقطع",
+                           "افهم المقطع", "افهم هذا", "تعلم من",
+                           "اشرح المقطع", "لخص المقطع", "من المتكلم",
+                           "منو المتكلم", "شنو قال", "ماذا قال",
+                           "رايك فيه", "رأيك فيه", "شاهده", "شاهد هذا"]
             .contains { value.contains(LibraryStore.normalized($0)) }
         guard hasLink || (mentions && (playVerb || commentVerb
             || value.contains("ابحث") || value.contains("دور")))
@@ -749,7 +764,7 @@ struct YouTubePlayerView: View {
                     .frame(height: 270)
                     .clipShape(RoundedRectangle(cornerRadius: 14))
             }
-            Text("أشغّل بالمشغل الرسمي فقط: لا أنزّل الفيديو ولا صوته ولا ترجمته، ولا أكشط تعليقاته، ولم أسمع كلامه. للتعليق الكامل على كلامه الصق نصه أو أرفق ملفاً محلياً تملكه.")
+            Text("أشغّل بالمشغل الرسمي فقط: لا أنزّل الفيديو ولا صوته ولا ترجمته، ولا أكشط تعليقاته، ولم أسمع كلامه من الرابط وحده. أبحث عن تفريغ أو نص رسمي للمحاضرة خارج YouTube؛ إن لم يوجد فالمتاح عنوانه ووصفه، وللفهم الكامل الصق نصه أو ارفع ملفاً محلياً من +.")
                 .font(.caption).foregroundStyle(.secondary)
         }
     }
@@ -830,7 +845,10 @@ struct ExternalWebView: View {
             Section("المخزن الخارجي") {
                 Text("عناوين مصادر محفوظة: \(external.records.count) (بلا نصوص صفحات). حذفها لا يغيّر كتبك ولا أي جواب ديني.")
                     .font(.caption)
-                Button("احذف المخزن الخارجي كله", role: .destructive) { external.clearExternal() }
+                Button("احذف المخزن الخارجي وذاكرته المعزولة كلها", role: .destructive) {
+                    external.clearExternal()
+                    SheikhExternalMemory.shared.clear()
+                }
             }
         }
         .navigationTitle("الويب للوقائع")

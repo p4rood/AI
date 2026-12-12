@@ -1,9 +1,11 @@
+import PhotosUI
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
 public struct AlBayanView: View {
     @StateObject private var model = AppModel()
+    @State private var pickedVideo: PhotosPickerItem?
 
     public init() {}
 
@@ -32,11 +34,50 @@ public struct AlBayanView: View {
         }
         .environment(\.layoutDirection, .rightToLeft)
         .onChange(of: model.path) { _, _ in model.activeKeyboardID = nil }
-        .fileImporter(isPresented: $model.importing, allowedContentTypes: [.pdf],
-                      allowsMultipleSelection: true) { outcome in
+        .fileImporter(
+            isPresented: $model.importing,
+            allowedContentTypes: model.importingVideo
+                ? [.movie, .video, .mpeg4Movie, .quickTimeMovie]
+                : [.pdf],
+            allowsMultipleSelection: !model.importingVideo) { outcome in
             if case .success(let urls) = outcome {
-                Task { @MainActor in
-                    for url in urls { await model.store.importPDF(url, category: model.importCategory) }
+                if model.importingVideo {
+                    if let url = urls.first {
+                        // نسخ مؤقت داخل نطاق الأمان ثم تحليل محلي.
+                        let scoped = url.startAccessingSecurityScopedResource()
+                        let copy = FileManager.default.temporaryDirectory
+                            .appendingPathComponent(
+                                "sheikh-video-\(UUID().uuidString).\(url.pathExtension.isEmpty ? "mov" : url.pathExtension)")
+                        do {
+                            try FileManager.default.copyItem(at: url, to: copy)
+                            if scoped { url.stopAccessingSecurityScopedResource() }
+                            model.analyzeLocalVideo(copy)
+                        } catch {
+                            if scoped { url.stopAccessingSecurityScopedResource() }
+                            model.noteVideoImportFailure(error)
+                        }
+                    }
+                } else {
+                    Task { @MainActor in
+                        for url in urls { await model.store.importPDF(url, category: model.importCategory) }
+                    }
+                }
+            }
+            model.importingVideo = false
+        }
+        .photosPicker(isPresented: $model.importingVideoPhotos,
+                      selection: $pickedVideo, matching: .videos)
+        .onChange(of: pickedVideo) { _, item in
+            guard let item else { return }
+            pickedVideo = nil
+            Task { @MainActor in
+                do {
+                    if let file = try await item.loadTransferable(
+                        type: SheikhVideoFile.self) {
+                        model.analyzeLocalVideo(file.url)
+                    }
+                } catch {
+                    model.noteVideoImportFailure(error)
                 }
             }
         }
@@ -178,7 +219,8 @@ private struct SettingsView: View {
                 Text("تتعلم على جهازك والتطبيق مفتوح وخامل فقط: من عقد كتبك المحمّلة وتصحيحاتك الصريحة، بدفعات صغيرة وتقدم ظاهر هنا، وتتوقف عند تفاعلك أو حرارة الجهاز أو ضعف البطارية. لا تتعلم ديناً من الويب أو المحادثة، ولا تدربت على نص القرآن.")
                     .font(.caption)
                 Toggle("التعلّم على الجهاز عند الخمول",
-                       isOn: $model.neural.learningEnabled)
+                       isOn: Binding(get: { model.neural.learningEnabled },
+                                     set: { model.neural.learningEnabled = $0 }))
             }
             Section("القرآن الكريم") {
                 Text(model.quran.statusText).font(.caption)
@@ -215,6 +257,8 @@ private struct SettingsView: View {
                 Text("المكالمة الحية بلا لمس بعد بدئها: استماع، فبحث في الكتب، فنطق، فعودة للاستماع. الميكروفون مغلق أثناء كلام الجهاز حتى لا يقاطع نفسه، فالمقاطعة حينها بزر.")
                     .font(.caption)
                 Text("الويب معزول للوقائع والأشخاص والقوانين بمصادر وروابط وتاريخ، لا يدخل المكتبة ولا يُقتبس دليلاً؛ الدين والحلال والحرام من القرآن وكتبك المضافة وحدها.")
+                    .font(.caption)
+                Text("فيديو محلي من +: تحليل على جهازك وحده بإطارات عند تغير المشهد ونص ظاهر وتصنيف مشهد وصوت وتفريغ عربي بتوقيتات وخط زمني، بلا نموذج رؤية خارجي ولا تعرف على وجه؛ هوية المتكلم من اسمه في الكلام أو الكتابة أو بيانات المقطع أو منك، وإن تعددت قال لم يثبت. رابط YouTube وحده مشغل رسمي وبيانات عامة وبحث نص رسمي خارج المنصة، بلا تنزيل صوت أو ترجمة ولا ادعاء مشاهدة.")
                     .font(.caption)
                 Text("التحكم داخل التطبيق فقط بأفعال معلنة، لا بنظام iPad.")
                     .font(.caption)
@@ -571,6 +615,28 @@ private struct ConversationView: View {
                 }
                 .padding(.horizontal, 12)
                 .padding(.top, 8)
+            }
+            if let progress = model.videoProgress {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text(model.videoStatus ?? "أحلل المقطع على جهازك…")
+                            .font(.callout.bold())
+                        Spacer(minLength: 0)
+                        Button("إلغاء التحليل", role: .destructive) {
+                            model.cancelVideoAnalysis()
+                        }
+                        .font(.callout)
+                    }
+                    ProgressView(value: progress)
+                    Text("التحليل على جهازك وحده: إطارات ونص ظاهر وكلام عربي بتوقيتات وتصنيف صوت، بلا تعرف على وجه وبلا إرسال المقطع لأحد.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .background(Color(white: 0.97),
+                            in: RoundedRectangle(cornerRadius: 18))
+                .padding(.horizontal, 16)
+                .padding(.top, 6)
             }
             loadingBanner
             callPanel
@@ -1028,6 +1094,12 @@ struct SheikhTextField: View {
                 Button {
                     Task { await model.perform(.openWeb) }
                 } label: { Label("الويب للوقائع", systemImage: "globe") }
+                Button {
+                    Task { await model.perform(.requestVideoPhotos) }
+                } label: { Label("فيديو من الصور — يشاهده شيخ ويفهمه", systemImage: "video.badge.plus") }
+                Button {
+                    Task { await model.perform(.requestVideoFiles) }
+                } label: { Label("فيديو من الملفات — يشاهده شيخ ويفهمه", systemImage: "film") }
                 Button {
                     Task { await model.perform(.requestImport(.trusted)) }
                 } label: { Label("إضافة كتاب معتمد PDF", systemImage: "doc.badge.plus") }
