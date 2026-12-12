@@ -97,6 +97,9 @@ final class AppModel: ObservableObject {
     @Published var importCategory = BookCategory.trusted
     @Published var pendingDelete: DeleteRequest?
     @Published var isAnswering = false
+    /// مشغل YouTube الرسمي الظاهر في المحادثة وشاشة الويب.
+    @Published var playingVideoID: String?
+    @Published var playingVideoTitle: String?
     /// كيبورد CivilBoard واحد فقط في التطبيق كله: معرف الحقل المفتوح.
     @Published var activeKeyboardID: String?
     @Published private(set) var activity: SheikhActivity?
@@ -373,6 +376,40 @@ final class AppModel: ObservableObject {
         if let recall = SheikhMind.recallReply(normalized: value,
                                                memory: memory) {
             await replyDialogue(recall, speakAnswer: speakAnswer)
+            return
+        }
+
+        // نص آية مباشرة: القرآن غير مدمج بعد، فلا آية مخترعة
+        // ولا من الويب؛ يبحث في الكتب المحملة عما يتصل بالموضوع.
+        if SheikhUniversal.isQuranVerseRequest(normalized: value) {
+            await answerQuranRequest(text, speakAnswer: speakAnswer)
+            return
+        }
+
+        // YouTube: رابط مستخدم أو «شغل مقطع كذا» أو تعليق على
+        // مقطع. عنوان ووصف عام فقط، ومشغل رسمي ظاهر عند التشغيل.
+        if let youtube = SheikhYouTube.request(
+            normalized: value, original: text) {
+            await answerYouTube(youtube, original: text,
+                                speakAnswer: speakAnswer)
+            return
+        }
+
+        // مقارنة معتقدات: معتقد غيره من مصادره العامة الظاهرة،
+        // والنقد والحكم والرد من كتب المستخدم وحدها.
+        if let belief = SheikhUniversal.beliefTopic(
+            normalized: value, original: text) {
+            await answerBelief(belief, original: text,
+                               speakAnswer: speakAnswer)
+            return
+        }
+
+        // تعليق كامل على كلام مقطع من نص يرفقه المستخدم نفسه:
+        // كلمات النص تبحث في الكتب، والأسماء كما في النص فقط.
+        if text.count >= 300,
+           ["علق", "تعليق", "رد علي", "رد على", "شنو رايك"]
+            .contains(where: { value.contains(LibraryStore.normalized($0)) }) {
+            await answerTranscriptComment(text, speakAnswer: speakAnswer)
             return
         }
 
@@ -685,11 +722,11 @@ final class AppModel: ObservableObject {
                 speakAnswer: speakAnswer)
         case .identity:
             await replyDialogue(
-                "أنا شيخ يا شيخ: عقل خاص مكتوب في كود هذا التطبيق، محلل عربي وبحث في كتبك وحالة تطبيق وقواعد حوار، لا نموذج لغوي خارجي ولا أوزان جاهزة. ديني وحلالي وحرامي من الكتب التي عندك فقط بنصها ومرجعها، والوقائع والأشخاص والقوانين أبحث عنها وأقرأ مصادرها في الويب المعزول. حواري الحر أضيق من نموذج لغوي، فلا أدّعي ما لا أملك.",
+                SheikhUniversal.identityLine + " عقل خاص مكتوب في كود هذا التطبيق، محلل عربي وبحث في كتبك وحالة تطبيق وقواعد حوار، لا نموذج لغوي خارجي ولا أوزان جاهزة. حلالي وحرامي من الكتب التي عندك فقط بنصها ومرجعها، والوقائع والأشخاص والقوانين أبحث عنها وأقرأ مصادرها في الويب المعزول. حواري الحر أضيق من نموذج لغوي، فلا أدّعي ما لا أملك.",
                 speakAnswer: speakAnswer)
         case .capabilities:
             await replyDialogue(
-                "أقدر يا شيخ: أرد التحية وأتحاور وأتذكر آخر موضوع ومتابعاته، أبحث في كتبك وأعرض النص بمرجعه وأقول «لم أجده في مكتبتك» إن غاب، أعلّمك درساً وأختبرك من النص، أبحث تلقائياً في الويب وأقرأ أهم المصادر لأي واقعة أو سياسة أو تاريخ أو شخص أو قانون بلا ويكيبيديا وأقارن مصادري، أفحص ادعاء «فلان يقول كذا عن الدين» فأفصل ثبوت نسبته من الويب عن الرد من كتبك وحدها، أحسب وأحوّل وحدات وألخص نصاً تلصقه استخراجياً، وأنفذ أوامر داخل التطبيق. أنا أقصى عقل خاص في الكود، لا نموذج لغوي مثلي تماماً، فلا أدّعي ذلك. جرّب: «سياسة العراق اليوم» أو «اشرح التضخم» أو «فلان يقول الصلاة مو واجبة».",
+                "أقدر يا شيخ: أرد التحية وأتحاور وأتذكر آخر موضوع ومتابعاته، أبحث في كتبك وأعرض النص بمرجعه وأقول «لم أجده في مكتبتك» إن غاب، أعلّمك درساً وأختبرك من النص، أبحث تلقائياً في الويب وأقرأ أهم المصادر لأي واقعة أو سياسة أو تاريخ أو شخص أو قانون بلا ويكيبيديا وأقارن مصادري، أفحص ادعاء «فلان يقول كذا عن الدين» فأفصل ثبوت نسبته من الويب عن الرد من كتبك وحدها، أبحث خلف الكواليس بعدة استعلامات وأقرأ الصفحات وأتتبع روابطها المرتبطة بحدود بلا نافذة تشاهدها، أعرف زماننا من ساعة جهازك وحكامنا ونظامنا من بحث الآن بمصادر وتواريخ لا ذاكرة قديمة، أبحث عن مقطع YouTube من نتائج الويب العامة أو رابطك وأفتح مشغله الرسمي ظاهراً داخل التطبيق بعنوانه ووصفه العام فقط بلا كشط صوت أو ترجمة ولا تنزيل، وأقارن معتقد غيرك من مصادره الظاهرة ثم أرد من كتبك وحدها وأقول من الصح بحسبها، ونص القرآن غير مضاف بعد فلن أخترع آية ولا آخذها من الويب، أحسب وأحوّل وحدات وألخص نصاً تلصقه استخراجياً، وأنفذ أوامر داخل التطبيق. أنا أقصى عقل خاص في الكود، لا نموذج لغوي مثلي تماماً، فلا أدّعي ذلك. جرّب: «من يحكم العراق الآن» أو «نظام العراق» أو «شغل مقطع» بعنوانه أو «ماذا يعتقد كذا وما الرد من كتبي».",
                 speakAnswer: speakAnswer)
         case .call:
             await replyDialogue("نعم يا شيخ، أنا أسمعك. تفضل، شنو عندك؟",
@@ -818,10 +855,14 @@ final class AppModel: ObservableObject {
     }
 
     /// بحث ويب بمراحل ظاهرة صادقة: بحث ثم قراءة مصادر، ثم يختفي المؤشر.
-    func searchExternal(_ query: String) async -> WebSearchOutcome {
+    func searchExternal(_ query: String, deep: Bool = false,
+                        variants: [String]? = nil,
+                        includeDomains: [String]? = nil) async -> WebSearchOutcome {
         activity = .searchingWeb
         defer { activity = nil }
-        return await external.search(query, onPhase: { [weak self] phase in
+        return await external.search(
+            query, deep: deep, variants: variants,
+            includeDomains: includeDomains, onPhase: { [weak self] phase in
             self?.activity = phase == .reading ? .readingSources : .searchingWeb
         })
     }
@@ -834,7 +875,7 @@ final class AppModel: ObservableObject {
             LibraryStore.normalized(original))
         isAnswering = true
         defer { isAnswering = false; activity = nil }
-        let outcome = await searchExternal(query)
+        let outcome = await searchExternal(query, deep: true)
         var passages: [DisplayPassage] = []
         let religious = WebIntent.hasReligiousGuard(LibraryStore.normalized(original))
         if religious {
@@ -845,7 +886,11 @@ final class AppModel: ObservableObject {
             lastResults = passages
         }
         activity = .verifying
-        var lines = ["يا شيخ، بحثت فعلاً في: \(outcome.searched.joined(separator: "، "))."]
+        var lines = ["يا شيخ، بحثت فعلاً خلف الكواليس بلا نافذة تشاهدها في: \(outcome.searched.joined(separator: "، "))."]
+        if ["حكامنا", "نظامنا", "حكومتنا", "رئيسنا", "دولتنا"]
+            .contains(where: { LibraryStore.normalized(original).contains($0) }) {
+            lines.append("فهمت «نا» على العراق من سياقك يا شيخ؛ إن كنت تقصد بلداً آخر فصححني. وهذه معرفة حالية من بحث الآن بمصادره وتواريخه، لا معلومة محفوظة قديمة عندي.")
+        }
         if !outcome.failures.isEmpty {
             lines.append("تعذّر: \(outcome.failures.joined(separator: "؛ ")).")
         }
@@ -881,6 +926,258 @@ final class AppModel: ObservableObject {
                 }.joined(separator: " ومصدر آخر: ")
                 await voice.speakAndWait(spoken)
             }
+        }
+    }
+
+    /// طلب آية: نص القرآن غير مضاف بعد لسبب الحقوق/المصدر،
+    /// فلا آية مخترعة ولا منسوبة للقرآن من الويب. يبحث في
+    /// الكتب المحملة عما يتصل بالموضوع ويعرضه بنصه ومرجعه.
+    private func answerQuranRequest(_ original: String,
+                                    speakAnswer: Bool) async {
+        lastTopic = original
+        lastTopicReligious = true
+        isAnswering = true
+        defer { isAnswering = false; activity = nil }
+        let found = await store.search(
+            original, category: .trusted,
+            onBook: { [weak self] title in
+                self?.activity = .searchingBook(title)
+            })
+        activity = .verifying
+        let ranked = SheikhMind.selfCheck(
+            SheikhMind.rank(found, query: original, cap: 4).ranked)
+        let passages = ranked.map { $0.passage }
+        lastResults = passages
+        var lines = ["يا شيخ، نص القرآن نفسه غير مضاف إلى مكتبتك بعد لسبب الحقوق والمصدر، فلن أخترع آية ولن أنسب للقرآن كلاماً من الويب. هذا حد صريح لا أتجاوزه."]
+        lines.append(passages.isEmpty
+            ? "وبحثت في كتبك المحملة عما يتصل بطلبك فلم أجده في مكتبتك. متى أضيف القرآن بمصدر مشروع وترخيص واضح صرت أجيب الآية بنصها وموضعها."
+            : "لكن هذا ما في كتبك المحملة مما يتصل بموضوعك، بنصه الحرفي ومرجعه المرفقين، وهو من الكتاب لا ادعاء أنه نص الآية:")
+        memory.remember(topic: original,
+                        sources: passages.map {
+                            "\($0.bookTitle) — \($0.locator)" })
+        saveMemory()
+        messages.append(ChatMessage(
+            isUser: false, text: lines.joined(separator: "\n"),
+            passages: passages))
+        memory.recordAssistant(lines.joined(separator: "\n"))
+        saveMemory()
+        if speakAnswer {
+            await voice.speakAndWait(String(lines.joined(separator: " ").prefix(700)))
+        }
+    }
+
+    /// YouTube بحدوده: بحث عبر نتائج الويب العامة مقيداً بنطاق
+    /// YouTube أو رابط المستخدم، عنوان ووصف عام متاح فقط،
+    /// ومشغل رسمي مضمن ظاهر عند طلب التشغيل. لا كشط صوت أو
+    /// ترجمة أو تعليقات، ولا تنزيل، ولا حكم على كلام لم يُسمع.
+    private func answerYouTube(_ request: SheikhYouTube.Request,
+                               original: String,
+                               speakAnswer: Bool) async {
+        isAnswering = true
+        defer { isAnswering = false; activity = nil }
+        let linkedID = SheikhYouTube.videoID(from: original)
+        var records: [ExternalRecord] = []
+        var failures: [String] = []
+        var videoID = linkedID
+        if let linkedID {
+            // عنوان ووصف عام من نتائج البحث عن المعرف، لا من
+            // كشط صفحة المقطع ولا صوته ولا ترجمته.
+            let outcome = await searchExternal(
+                "\(linkedID) youtube",
+                includeDomains: ["youtube.com", "youtu.be"])
+            records = outcome.records.filter {
+                SheikhYouTube.videoID(from: $0.urlString) == linkedID
+            }
+            if records.isEmpty { records = Array(outcome.records.prefix(3)) }
+            failures = outcome.failures
+        } else if let topic = request.topic {
+            let outcome = await searchExternal(
+                topic + " youtube",
+                includeDomains: ["youtube.com", "youtu.be"])
+            records = outcome.records
+            failures = outcome.failures
+            videoID = records.compactMap {
+                SheikhYouTube.videoID(from: $0.urlString)
+            }.first
+        }
+        let chosen = records.first {
+            SheikhYouTube.videoID(from: $0.urlString) == videoID
+        } ?? records.first
+        if request.play, let videoID {
+            playingVideoID = videoID
+            playingVideoTitle = chosen?.title
+        }
+        lastTopic = request.topic ?? chosen?.title ?? "مقطع YouTube"
+        lastTopicReligious = false
+        var lines: [String] = []
+        if let chosen {
+            lines.append("يا شيخ، هذا ما وجدته في نتائج الويب العامة عن المقطع: «\(chosen.title)». الوصف العام المتاح في النتيجة مرفق بمصدره ورابطه وتاريخه.")
+        } else if linkedID != nil {
+            lines.append("يا شيخ، رابطك وصلني، لكن لم تصلني نتيجة عامة بعنوانه ووصفه، فلن أخترع عنواناً.")
+        } else {
+            lines.append("يا شيخ، بحثت في نتائج YouTube العامة عبر الويب ولم أجد مقطعاً مطابقاً كافياً، ولن أخترع مقطعاً. جرّب عنواناً أدق أو الصق رابطه.")
+        }
+        if !failures.isEmpty {
+            lines.append("تعذّر: \(failures.joined(separator: "؛ ")).")
+        }
+        if request.play, videoID != nil {
+            lines.append("فتحت لك المشغل الرسمي المضمن ظاهراً داخل التطبيق، فوق مربع الكتابة. قد يحتاج التشغيل نقرتك، وبعض المقاطع يمنع صاحبها التضمين فيظهر منعه في المشغل نفسه.")
+        }
+        lines.append("حدي صريح يا شيخ: لا نافذة مخفية تشغّل وتكشط، لم أسمع كلام المقطع، ولا أنزّل فيديو ولا صوتاً ولا ترجمة ولا أكشط تعليقات، ولا أتجاوز تسجيل دخول أو حظراً أو شروط موقع. المتاح لي عنوان ووصف عام فقط.")
+        if request.comment {
+            lines.append("وللتعليق الكامل على كلامه: الصق نصه أو ترجمته هنا أو أرفق ملفاً محلياً تملكه، فأعلق على النص نفسه وأرد من كتبك. بلا نص لا أحكم على كلام لم أسمعه، ولا أسمي شخصاً من صورة ولا أتعرف على الوجوه.")
+            // إن حمل العنوان أو الوصف ادعاء دينياً ظاهراً، فالرد
+            // من الكتب وحدها على ذلك الظاهر، لا على المقطع كله.
+            if let chosen,
+               SheikhDialogue.isReligious(
+                LibraryStore.normalized(chosen.title + " " + chosen.snippet)) {
+                let found = await store.search(
+                    chosen.title, category: .trusted,
+                    onBook: { [weak self] title in
+                        self?.activity = .searchingBook(title)
+                    })
+                activity = .verifying
+                let ranked = SheikhMind.selfCheck(
+                    SheikhMind.rank(found, query: chosen.title, cap: 3).ranked)
+                let passages = ranked.map { $0.passage }
+                lines.append(passages.isEmpty
+                    ? "وفي العنوان أو الوصف الظاهر ما يتصل بالدين، وبحثت في كتبك فلم أجده في مكتبتك، فلن أرد من الويب."
+                    : "وفي العنوان أو الوصف الظاهر ما يتصل بالدين، فهذا رد كتبك وحدها على الظاهر فقط، بنصه ومرجعه المرفقين:")
+                memory.remember(topic: lastTopic ?? "مقطع YouTube",
+                                sources: records.map {
+                                    "\($0.title) — \($0.urlString)" })
+                saveMemory()
+                messages.append(ChatMessage(
+                    isUser: false, text: lines.joined(separator: "\n"),
+                    passages: passages, externalRecords: records))
+                memory.recordAssistant(lines.joined(separator: "\n"))
+                saveMemory()
+                if speakAnswer {
+                    await voice.speakAndWait(
+                        String(lines.joined(separator: " ").prefix(800)))
+                }
+                return
+            }
+        }
+        memory.remember(topic: lastTopic ?? "مقطع YouTube",
+                        sources: records.map {
+                            "\($0.title) — \($0.urlString)" })
+        saveMemory()
+        messages.append(ChatMessage(
+            isUser: false, text: lines.joined(separator: "\n"),
+            externalRecords: records))
+        memory.recordAssistant(lines.joined(separator: "\n"))
+        saveMemory()
+        if speakAnswer {
+            await voice.speakAndWait(
+                String(lines.joined(separator: " ").prefix(800)))
+        }
+    }
+
+    /// مقارنة معتقدات: أولاً معتقد غيره من مصادره العامة
+    /// الظاهرة بمصدر وتاريخ، منسوباً إليها لا متبنى ولا مشهّراً
+    /// به بلا مصدر؛ ثانياً النقد والحكم والرد من كتب المستخدم
+    /// المضافة وحدها باقتباس حرفي ومرجع؛ ثالثاً من الصح بحسب
+    /// كتبه، وإن غاب الدليل «لم أجده في مكتبتك» بلا اختراع.
+    private func answerBelief(_ topic: String, original: String,
+                              speakAnswer: Bool) async {
+        lastTopic = topic
+        lastTopicReligious = true
+        discussionTopic = nil
+        isAnswering = true
+        defer { isAnswering = false; activity = nil }
+        let outcome = await searchExternal(
+            topic, deep: true,
+            variants: ["\(topic) معتقداتهم من مصادرهم الرسمية",
+                       "\(topic) عقيدة معتقدات مصدر",
+                       topic])
+        let found = await store.search(
+            topic, category: .trusted,
+            onBook: { [weak self] title in
+                self?.activity = .searchingBook(title)
+            })
+        activity = .verifying
+        let ranked = SheikhMind.selfCheck(
+            SheikhMind.rank(found, query: topic, cap: 4).ranked)
+        let passages = ranked.map { $0.passage }
+        lastResults = passages
+        var lines = [SheikhUniversal.identityLine]
+        lines.append("يا شيخ، أفصل لك في «\(topic)» ثلاثة أشياء لا أخلطها:")
+        if outcome.records.isEmpty {
+            lines.append("أولاً — معتقداتهم من مصادرهم: بحثت خلف الكواليس ولم أجد مصدراً عاماً كافياً، فلن أنسب إليهم معتقداً بلا مصدر ولا أشهّر بهم.")
+        } else {
+            lines.append("أولاً — معتقداتهم كما تعرضها مصادرهم العامة الظاهرة المرفقة بعناوينها وروابطها وتواريخها، منسوبة إليها لا أتبناها ولا أزيد عليها. فرّق بين مصدرهم الرسمي وكلام غيرهم عنهم، وانتبه للتعارض:")
+            let synthesis = SheikhUniversal.webSynthesis(
+                outcome.records, query: topic)
+            if !synthesis.isEmpty { lines.append(synthesis) }
+        }
+        if !outcome.failures.isEmpty {
+            lines.append("تعذّر في البحث: \(outcome.failures.joined(separator: "؛ ")).")
+        }
+        if passages.isEmpty {
+            lines.append("ثانياً — الرد من كتبك: لم أجده في مكتبتك، فلن أخترع نقداً دينياً من الويب ولا من عندي، ولن أقول من الصح بلا دليل من كتبك. جرّب كلمات أقرب للفظ الكتب في موضوع المعتقد.")
+        } else {
+            lines.append("ثانياً — النقد والحكم والرد من كتبك المضافة وحدها، ثقة أقوى مقطع \(ranked.first?.confidence ?? "")، والنصوص المرفقة حرفية بمراجعها وهي الحكم لا كلامي ولا كلام الويب:")
+            for passage in passages {
+                lines.append("• \(passage.bookTitle) — \(passage.locator)")
+            }
+            lines.append("ثالثاً — من الصح؟ بحسب كتبك المضافة: الحق ما دل عليه لفظ نصوصها المرفقة، فما خالفها من المعتقد المعروض مردود بها، وما لم تمسّه النصوص لا أحمّلها إياه. اقرأ النص وقارنه بنفسك يا شيخ، وقل «هات الدليل» لأعيد أقواها أو «درس» أعلّمك منه.")
+        }
+        lines.append("تنبيه القرآن: نص القرآن نفسه غير مضاف بعد لسبب الحقوق، فلن أخترع آية ولا آخذها من الويب؛ ما استعملته هنا من كتبك المحملة وحدها.")
+        memory.remember(
+            topic: topic,
+            sources: outcome.records.map {
+                "\($0.title) — \($0.urlString)" }
+                + passages.map { "\($0.bookTitle) — \($0.locator)" })
+        saveMemory()
+        messages.append(ChatMessage(
+            isUser: false, text: lines.joined(separator: "\n"),
+            passages: passages, externalRecords: outcome.records))
+        memory.recordAssistant(lines.joined(separator: "\n"))
+        saveMemory()
+        if speakAnswer {
+            await voice.speakAndWait(
+                String(lines.joined(separator: " ").prefix(900)))
+        }
+    }
+
+    /// تعليق على نص مقطع أرفقه المستخدم: كلمات النص المفتاحية
+    /// تبحث في الكتب وحدها، والأسماء كما في النص فقط، بلا تعرف
+    /// على وجوه وبلا حكم على ما ليس في النص.
+    private func answerTranscriptComment(_ original: String,
+                                         speakAnswer: Bool) async {
+        isAnswering = true
+        defer { isAnswering = false; activity = nil }
+        let keywords = SheikhMind.keywords(from: original, limit: 8)
+        let query = keywords.joined(separator: " ")
+        let found = await store.search(
+            query, category: .trusted,
+            onBook: { [weak self] title in
+                self?.activity = .searchingBook(title)
+            })
+        activity = .verifying
+        let ranked = SheikhMind.selfCheck(
+            SheikhMind.rank(found, query: query, cap: 4).ranked)
+        let passages = ranked.map { $0.passage }
+        lastResults = passages
+        lastTopic = "تعليق على نص مقطع"
+        lastTopicReligious = true
+        var lines = ["يا شيخ، أعلق على النص الذي أرفقته أنت وحده، لا على صورة ولا وجه ولا كلام لم يصلني. كلماته المفتاحية: \(keywords.joined(separator: "، ")). والأسماء عندي كما في نصك فقط."]
+        lines.append(passages.isEmpty
+            ? "بحثت بتلك الكلمات في كتبك فلم أجده في مكتبتك، فلن أخترع رداً دينياً من الويب."
+            : "وهذا رد كتبك وحدها بنصه الحرفي ومرجعه المرفقين، قارنه بكلام النص بنفسك؛ إن خالفه فهو مردود بالنص، وإن لم يمسّه فلا أحمّل النص ما لم يقل:")
+        memory.remember(topic: "تعليق على نص مقطع",
+                        sources: passages.map {
+                            "\($0.bookTitle) — \($0.locator)" })
+        saveMemory()
+        messages.append(ChatMessage(
+            isUser: false, text: lines.joined(separator: "\n"),
+            passages: passages))
+        memory.recordAssistant(lines.joined(separator: "\n"))
+        saveMemory()
+        if speakAnswer {
+            await voice.speakAndWait(
+                String(lines.joined(separator: " ").prefix(800)))
         }
     }
 

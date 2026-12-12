@@ -76,7 +76,16 @@ enum WebIntent {
                                   "من اسس", "من اخترع", "من اكتشف",
                                   "سكان", "مساحه", "حدود الدوله",
                                   "امس", "البارحه", "الان في", "حاليا",
-                                  "اخر اخبار", "شنو صار", "ماذا حدث"]
+                                  "اخر اخبار", "شنو صار", "ماذا حدث",
+                                  // زماننا ومكاننا وحكامنا ونظامنا: معرفة
+                                  // حالية من بحث الآن، لا محفوظة قديمة.
+                                  "من يحكم", "يحكم العراق", "حاكم العراق",
+                                  "حكامنا", "حكومتنا", "رئيسنا", "دولتنا",
+                                  "نظام العراق", "نظام الحكم", "نظامنا",
+                                  "رئيس الوزراء", "رئيس الجمهوريه",
+                                  "من الرئيس", "زماننا", "مكاننا",
+                                  "وين احنا", "اين نحن", "شنو وضع العراق",
+                                  "وضع العراق", "العراق الان", "العراق اليوم"]
 
     static func hasReligiousGuard(_ normalized: String) -> Bool {
         religiousGuards.contains { normalized.contains($0) }
@@ -86,7 +95,9 @@ enum WebIntent {
     /// وحدها لا تحبس السؤال في الكتب إن كان عن حاكم ومكان.
     static func isRulerQuestion(_ normalized: String) -> Bool {
         let ruler = ["من حكم", "حكم بغداد", "حكم العراق", "حكم مصر",
-                     "حكم الشام", "حكم الدوله", "حكم البلاد"]
+                     "حكم الشام", "حكم الدوله", "حكم البلاد",
+                     "من يحكم", "يحكم العراق", "حاكم العراق", "حكامنا",
+                     "نظام العراق", "نظام الحكم", "نظامنا", "حكومتنا"]
             .contains { normalized.contains($0) }
         let strongReligious = ["حلال", "حرام", "يجوز", "فتوي", "توحيد",
                                "شرك", "عقيده"]
@@ -177,9 +188,46 @@ final class ExternalStore: ObservableObject {
             || host == "wikidata.org" || host.hasSuffix(".wikidata.org")
     }
 
-    /// التطبيق نفسه يبحث ويقرأ: Tavily Search ثم Extract لأهم الصفحات،
-    /// وترتيب المقاطع ذات الصلة عندنا. لا جواب مولّد من Tavily.
-    func search(_ query: String,
+    /// استعلامات متعددة لبحث عميق خلف الكواليس بلا نافذة يشاهدها
+    /// المستخدم: الأصلي، ثم صيغة مصدر رسمي، ثم صيغة حداثة.
+    /// للعراق وحكامه ونظامه صيغ رسمية مخصصة، فالمعرفة حالية من
+    /// بحث الآن بمصادر وتواريخ، لا محفوظة قديمة.
+    static func queryVariants(for query: String) -> [String] {
+        let value = LibraryStore.normalized(query)
+        var variants = [query]
+        let iraqRule = value.contains("العراق") || value.contains("حكامنا")
+            || value.contains("نظامنا") || value.contains("حكومتنا")
+        let ruleTopic = ["يحكم", "حاكم", "حكام", "رئيس", "حكومه",
+                         "نظام", "دستور", "قانون", "برلمان"]
+            .contains { value.contains($0) }
+        if iraqRule && ruleTopic {
+            variants.append("رئيس جمهورية العراق الحالي ورئيس مجلس الوزراء العراقي الحالي مصدر رسمي")
+            variants.append("نظام الحكم في العراق دستور جمهورية العراق مصدر رسمي")
+        } else if iraqRule {
+            variants.append(query + " آخر الأخبار اليوم")
+            variants.append(query + " مصدر رسمي")
+        } else if ["اليوم", "حاليا", "الان", "اخبار", "رئيس", "حكومه",
+                   "قانون", "سعر", "انتخابات"]
+            .contains(where: { value.contains($0) }) {
+            variants.append(query + " مصدر رسمي")
+            variants.append(query + " آخر تحديث")
+        } else {
+            variants.append(query + " مصدر رسمي")
+            variants.append(query + " شرح موثق")
+        }
+        var seen = Set<String>()
+        return variants.filter { seen.insert($0).inserted }.prefix(3).map { $0 }
+    }
+
+    /// التطبيق نفسه يبحث ويقرأ خلف الكواليس: Tavily Search (بحث
+    /// عميق = حتى 3 استعلامات مدموجة بلا تكرار) ثم Extract لأهم
+    /// الصفحات، وتتبع حتى رابطين مرتبطين من الصفحات المقروءة
+    /// وقراءتهما، وترتيب المقاطع عندنا. لا نافذة مخفية تكشط،
+    /// لا تجاوز تسجيل دخول أو حظر أو شروط، لا جواب مولّد.
+    /// عند حد الاستعمال (429) يتوقف ولا يُعاد الطرق.
+    func search(_ query: String, deep: Bool = false,
+                variants customVariants: [String]? = nil,
+                includeDomains: [String]? = nil,
                 onPhase: (@MainActor (ExternalPhase) -> Void)? = nil) async -> WebSearchOutcome {
         isSearching = true
         defer { isSearching = false }
@@ -189,34 +237,55 @@ final class ExternalStore: ObservableObject {
             outcome.failures.append("الاستعلام فارغ")
             return outcome
         }
+        let queries = deep
+            ? Array((customVariants ?? Self.queryVariants(for: trimmed)).prefix(3))
+            : [trimmed]
 
         onPhase?(.searching)
-        outcome.searched.append("Tavily بحثاً (بلا مفتاح)")
-        let hits: [TavilyHit]
-        do {
-            hits = try await tavilySearch(trimmed)
-        } catch {
-            outcome.failures.append("Tavily بحثاً: \(error.localizedDescription)")
+        var allHits: [TavilyHit] = []
+        for (offset, variant) in queries.enumerated() {
+            outcome.searched.append(
+                "Tavily بحثاً \(offset + 1)/\(queries.count): «\(variant)»")
+            do {
+                allHits += try await tavilySearch(
+                    variant, includeDomains: includeDomains)
+            } catch {
+                outcome.failures.append(
+                    "Tavily بحثاً «\(variant)»: \(error.localizedDescription)")
+                // حد الاستعمال أو رفض الوصول: توقف صريح، لا طرق متكرر.
+                if (error as NSError).code == 429
+                    || (error as NSError).code == 401
+                    || (error as NSError).code == 403 {
+                    break
+                }
+            }
+        }
+        if allHits.isEmpty {
             lastRecords = []
             status = "تعذّر البحث: \(outcome.failures.joined(separator: "؛ ")). لم أخترع جواباً."
             return outcome
         }
 
-        // ترتيبنا: درجة Tavily أساساً، وتصفية ويكي دفاعاً ثانياً، وإزالة تكرار.
-        var seen = Set<String>()
-        var ranked = hits
-            .filter { !Self.isExcludedHost($0.url) }
-            .filter { seen.insert($0.url).inserted }
+        // دمج الاستعلامات: تصفية ويكي، إزالة تكرار الرابط مع إبقاء
+        // الأعلى درجة، وترتيب بدرجة Tavily.
+        var bestByURL: [String: TavilyHit] = [:]
+        for hit in allHits where !Self.isExcludedHost(hit.url) {
+            if let existing = bestByURL[hit.url],
+               (existing.score ?? 0) >= (hit.score ?? 0) { continue }
+            bestByURL[hit.url] = hit
+        }
+        var ranked = bestByURL.values
             .sorted { ($0.score ?? 0) > ($1.score ?? 0) }
-        ranked = Array(ranked.prefix(8))
+        ranked = Array(ranked.prefix(deep ? 10 : 8))
 
         var extractedText: [String: String] = [:]
-        if !ranked.isEmpty {
+        let readCount = min(deep ? 6 : 4, ranked.count)
+        if readCount > 0 {
             onPhase?(.reading)
-            outcome.searched.append("Tavily قراءةً لأهم \(min(4, ranked.count)) صفحات")
+            outcome.searched.append("Tavily قراءةً لأهم \(readCount) صفحات")
             do {
                 extractedText = try await tavilyExtract(
-                    urls: ranked.prefix(4).map(\.url), query: trimmed)
+                    urls: ranked.prefix(readCount).map(\.url), query: trimmed)
             } catch {
                 // فشل القراءة لا يلغي نتائج البحث؛ يُقال صراحة ونعرض المقتطفات.
                 outcome.failures.append("قراءة الصفحات: \(error.localizedDescription)")
@@ -233,6 +302,49 @@ final class ExternalStore: ObservableObject {
                 sourceLabel: page == nil ? "Tavily — مقتطف بحث" : "Tavily — صفحة مقروءة",
                 fetchedAt: Date(), publishedDate: hit.publishedDate,
                 extracted: page != nil)
+        }
+
+        // تتبع روابط ذات صلة بحدود: حتى رابطان ظاهران في نص
+        // الصفحات المقروءة نفسها، لا ويكي ولا YouTube ولا روابط
+        // تسجيل دخول، يُقرآن ويوسمان رابطاً مرتبطاً بمصدره.
+        if deep, !extractedText.isEmpty {
+            let known = Set(ranked.map(\.url))
+            var followed: [(url: String, from: String)] = []
+            for hit in ranked where followed.count < 2 {
+                guard let page = extractedText[hit.url] else { continue }
+                for link in Self.links(in: page)
+                where followed.count < 2 && !known.contains(link)
+                    && !followed.contains(where: { $0.url == link })
+                    && !Self.isExcludedHost(link)
+                    && SheikhYouTube.videoID(from: link) == nil
+                    && !link.lowercased().contains("login")
+                    && !link.lowercased().contains("signin") {
+                    followed.append((link, hit.title))
+                }
+            }
+            if !followed.isEmpty {
+                outcome.searched.append(
+                    "تتبع \(followed.count) رابطاً مرتبطاً من الصفحات المقروءة وقراءته")
+                do {
+                    let pages = try await tavilyExtract(
+                        urls: followed.map(\.url), query: trimmed)
+                    for item in followed {
+                        guard let page = pages[item.url] else { continue }
+                        let host = URL(string: item.url)?.host ?? item.url
+                        outcome.records.append(ExternalRecord(
+                            id: UUID(), query: trimmed,
+                            title: "رابط مرتبط: \(host)",
+                            snippet: Self.bestPassages(from: page, query: trimmed),
+                            urlString: item.url,
+                            sourceLabel: "Tavily — رابط مرتبط من «\(item.from)»",
+                            fetchedAt: Date(), publishedDate: nil,
+                            extracted: true))
+                    }
+                } catch {
+                    outcome.failures.append(
+                        "قراءة الروابط المرتبطة: \(error.localizedDescription)")
+                }
+            }
         }
         lastRecords = outcome.records
 
@@ -252,8 +364,25 @@ final class ExternalStore: ObservableObject {
         }
         status = outcome.records.isEmpty
             ? "بحثت في Tavily ولم أجد نتيجة كافية. هذا لا يعني عدم الوجود."
-            : "بحثت وقرأت عبر Tavily بلا مفتاح. الاستعلام وحده ذهب إليه، لا كتبك ولا محادثتك."
+            : "بحثت بـ\(queries.count) استعلاماً وقرأت عبر Tavily بلا مفتاح. الاستعلامات وروابط النتائج وحدها ذهبت إليه، لا كتبك ولا محادثتك."
         return outcome
+    }
+
+    /// روابط ظاهرة في نص صفحة مقروءة، بلا كشط إضافي.
+    private static func links(in text: String) -> [String] {
+        guard let regex = try? NSRegularExpression(
+            pattern: #"https?://[^\s\)\]"'<>]+"#) else { return [] }
+        let range = NSRange(text.startIndex..., in: text)
+        return regex.matches(in: text, range: range).compactMap { match in
+            guard let matchRange = Range(match.range, in: text) else { return nil }
+            var link = String(text[matchRange])
+            while let last = link.last, ".,;:!?".contains(last) {
+                link.removeLast()
+            }
+            guard let url = URL(string: link),
+                  url.path.count > 1 else { return nil }
+            return link
+        }
     }
 
     private func persist() {
@@ -275,6 +404,7 @@ final class ExternalStore: ObservableObject {
 
     private struct SearchRequest: Encodable {
         let query: String
+        var includeDomains: [String]? = nil
         let searchDepth = "basic"
         let maxResults = 8
         let includeAnswer = false
@@ -290,6 +420,7 @@ final class ExternalStore: ObservableObject {
             case includeAnswer = "include_answer"
             case includeRawContent = "include_raw_content"
             case includeImages = "include_images"
+            case includeDomains = "include_domains"
             case excludeDomains = "exclude_domains"
         }
     }
@@ -346,9 +477,12 @@ final class ExternalStore: ObservableObject {
         }
     }
 
-    private func tavilySearch(_ query: String) async throws -> [TavilyHit] {
+    private func tavilySearch(_ query: String,
+                              includeDomains: [String]? = nil) async throws -> [TavilyHit] {
+        var request = SearchRequest(query: query)
+        request.includeDomains = includeDomains
         let response: SearchResponse = try await tavilyPost(
-            path: "/search", body: SearchRequest(query: query))
+            path: "/search", body: request)
         return (response.results ?? []).map {
             TavilyHit(title: $0.title, url: $0.url, content: $0.content,
                       score: $0.score, publishedDate: $0.publishedDate)
@@ -453,6 +587,136 @@ final class ExternalStore: ObservableObject {
     }
 }
 
+// MARK: - YouTube بحدوده الصريحة
+//
+// بحث المقطع عبر نتائج الويب العامة (Tavily مقيداً بنطاق
+// YouTube) أو رابط يعطيه المستخدم، وقراءة العنوان والوصف العام
+// المتاح في نتائج البحث فقط، والتشغيل بالمشغل الرسمي المضمن
+// ظاهراً داخل التطبيق. لا نافذة مخفية تشغّل وتكشط الصوت أو
+// الترجمة أو التعليقات، ولا تنزيل فيديو/صوت/ترجمة، ولا تجاوز
+// تسجيل دخول أو حظر أو شروط. التعليق الكامل على كلام مقطع من
+// نص يرفقه المستخدم أو ملف محلي يملكه، وإن لم يتوفر صرّح شيخ
+// أن المتاح عنوان ووصف فقط ولم يسمع المقطع.
+
+enum SheikhYouTube {
+    /// معرف فيديو من رابط أو نص يحوي رابطاً، وإلا nil.
+    static func videoID(from text: String) -> String? {
+        let patterns = [
+            #"youtube\.com/watch\?[^ \s]*v=([A-Za-z0-9_-]{6,20})"#,
+            #"youtu\.be/([A-Za-z0-9_-]{6,20})"#,
+            #"youtube\.com/(?:shorts|embed|live)/([A-Za-z0-9_-]{6,20})"#,
+        ]
+        for pattern in patterns {
+            guard let regex = try? NSRegularExpression(pattern: pattern),
+                  let match = regex.firstMatch(
+                    in: text, range: NSRange(text.startIndex..., in: text)),
+                  match.numberOfRanges > 1,
+                  let range = Range(match.range(at: 1), in: text)
+            else { continue }
+            return String(text[range])
+        }
+        return nil
+    }
+
+    static func embedURL(videoID: String) -> URL? {
+        var components = URLComponents()
+        components.scheme = "https"
+        components.host = "www.youtube-nocookie.com"
+        components.path = "/embed/\(videoID)"
+        components.queryItems = [
+            URLQueryItem(name: "playsinline", value: "1"),
+            URLQueryItem(name: "rel", value: "0"),
+        ]
+        return components.url
+    }
+
+    /// طلب مقطع: «شغل مقطع كذا» / «ابحث في يوتيوب عن كذا» /
+    /// «علق على هذا المقطع» مع رابط أو بدونه.
+    struct Request {
+        let topic: String?
+        let play: Bool
+        let comment: Bool
+    }
+
+    static func request(normalized: String,
+                        original: String) -> Request? {
+        let value = normalized
+        let hasLink = videoID(from: original) != nil
+        let mentions = value.contains("يوتيوب") || value.contains("youtube")
+            || value.contains("مقطع") || value.contains("فيديو")
+        let playVerb = ["شغل", "شغّل", "افتح مقطع", "اعرض مقطع",
+                        "اريد اشاهد", "خليني اشاهد", "شاهد"]
+            .contains { value.contains(LibraryStore.normalized($0)) }
+        let commentVerb = ["علق علي", "علق على", "تعليقك علي",
+                           "رد علي المقطع", "رد على المقطع",
+                           "شنو رايك بالمقطع", "ما رايك بالمقطع"]
+            .contains { value.contains(LibraryStore.normalized($0)) }
+        guard hasLink || (mentions && (playVerb || commentVerb
+            || value.contains("ابحث") || value.contains("دور")))
+        else { return nil }
+        // «مقطع في كتبي» بحث كتب لا YouTube.
+        if !hasLink, value.contains("كتبي") || value.contains("في الكتب") {
+            return nil
+        }
+        // الموضوع: ما بعد «مقطع/فيديو/عن» بلا رابط وبلا أفعال الطلب.
+        var topic = original
+        if let range = topic.range(of: "https://") ?? topic.range(of: "http://") {
+            topic = String(topic[..<range.lowerBound])
+        }
+        for marker in ["شغل مقطع", "شغّل مقطع", "شغل فيديو", "افتح مقطع",
+                       "ابحث في يوتيوب عن", "ابحث في اليوتيوب عن",
+                       "دور في يوتيوب عن", "مقطع عن", "فيديو عن",
+                       "شغل", "شغّل", "علق على هذا المقطع",
+                       "علق على المقطع", "في يوتيوب", "على يوتيوب",
+                       "يوتيوب", "مقطع", "فيديو"] {
+            if let range = topic.range(of: marker) {
+                topic = String(topic[range.upperBound...])
+                break
+            }
+        }
+        topic = topic.trimmingCharacters(
+            in: CharacterSet.whitespaces.union(
+                CharacterSet(charactersIn: "؟?،.:\"«»")))
+        return Request(topic: topic.isEmpty ? nil : topic,
+                       play: playVerb || (hasLink && !commentVerb),
+                       comment: commentVerb)
+    }
+}
+
+/// المشغل الرسمي المضمن ظاهراً داخل التطبيق، لا مخفياً ولا
+/// مفصول الصوت عنه. بعض المقاطع يمنع صاحبها التضمين فيظهر
+/// منعه في المشغل نفسه، والتشغيل قد يحتاج نقرة المستخدم.
+struct YouTubePlayerView: View {
+    let videoID: String
+    var title: String? = nil
+    var onClose: (() -> Void)? = nil
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Label("مشغل YouTube الرسمي — ظاهر داخل التطبيق",
+                      systemImage: "play.rectangle.fill")
+                    .font(.headline)
+                Spacer(minLength: 0)
+                if let onClose {
+                    Button("أغلق المشغل", role: .destructive) { onClose() }
+                        .font(.callout)
+                }
+            }
+            if let title, !title.isEmpty {
+                Text(title).font(.callout).lineLimit(2)
+            }
+            if let url = SheikhYouTube.embedURL(videoID: videoID) {
+                WebBrowserView(url: url)
+                    .frame(height: 270)
+                    .clipShape(RoundedRectangle(cornerRadius: 14))
+            }
+            Text("أشغّل بالمشغل الرسمي فقط: لا أنزّل الفيديو ولا صوته ولا ترجمته، ولا أكشط تعليقاته، ولم أسمع كلامه. للتعليق الكامل على كلامه الصق نصه أو أرفق ملفاً محلياً تملكه.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+}
+
 // MARK: - متصفح داخل التطبيق لفتح المصدر نفسه
 
 struct WebBrowserView: UIViewRepresentable {
@@ -507,6 +771,15 @@ struct ExternalWebView: View {
                     }
                 }
             }
+            if let videoID = model.playingVideoID {
+                Section("YouTube") {
+                    YouTubePlayerView(videoID: videoID,
+                                      title: model.playingVideoTitle) {
+                        model.playingVideoID = nil
+                        model.playingVideoTitle = nil
+                    }
+                }
+            }
             if let url = external.browserURL {
                 Section("المصدر") {
                     Text(url.absoluteString).font(.caption2).foregroundStyle(.secondary)
@@ -552,6 +825,12 @@ struct ExternalWebView: View {
                 .font(.caption2).foregroundStyle(.secondary)
             Text(record.urlString).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
             HStack {
+                if let videoID = SheikhYouTube.videoID(from: record.urlString) {
+                    Button("شغّل بالمشغل الرسمي") {
+                        model.playingVideoID = videoID
+                        model.playingVideoTitle = record.title
+                    }
+                }
                 if let url = record.url {
                     Button("اعرض هنا") { external.openBrowser(url) }
                     Link("افتح المصدر", destination: url)

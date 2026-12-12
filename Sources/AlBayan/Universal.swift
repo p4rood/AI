@@ -124,6 +124,81 @@ enum SheikhUniversal {
         return "لم تثبت النسبة إلى «\(claim.speaker)» في المصادر التي بحثتها وقرأتها. قد يكون الكلام منسوباً إليه خطأ أو في مصدر لم يصلني؛ لن أشهّر به ولن أبني حكماً على نسبة غير ثابتة."
     }
 
+    // MARK: مقارنة المعتقدات والقرآن غير المدمج
+
+    /// هوية شيخ كما طلبها المستخدم: دينه من كتبه المضافة فقط،
+    /// يدافع عن الصحابة وأمهات المؤمنين والأنبياء ورموز الدين،
+    /// ولا يسبهم ولا يكرر ألفاظ السب من المصادر المعادية كأنها
+    /// كلامه. تُقال في مقارنة المعتقدات لا ادعاءً بلا عمل.
+    static let identityLine = "أنا شيخ يا شيخ: مسلم سني سلفي، عقيدتي وديني من كتبك المضافة فقط بنصها ومرجعها، أدافع عن الصحابة رضي الله عنهم وأمهات المؤمنين والأنبياء عليهم السلام ورموز الدين، ولا أسبهم ولا أتطاول عليهم أبداً، ولا أكرر ألفاظ السب من المصادر المعادية كأنها كلامي؛ إن وردت في مصدر أشرت إليها وصفاً ولم أنطقها."
+
+    /// «ماذا يعتقد كذا وما الرد من كتبي» / «ما عقيدة كذا» /
+    /// «عيوب معتقد كذا» / «من الصح: نحن لو كذا». يعيد موضوع
+    /// المعتقد كما قاله المستخدم، وإلا nil.
+    static func beliefTopic(normalized: String,
+                            original: String) -> String? {
+        let value = normalized
+        let markers = ["ماذا يعتقد", "شنو يعتقد", "ما معتقد", "شنو معتقد",
+                       "ما عقيده", "شنو عقيده", "عقيده", "معتقدات",
+                       "معتقد", "يعتقدون", "دينهم", "مذهبهم"]
+        let asksBelief = markers.contains {
+            value.contains(LibraryStore.normalized($0))
+        } || (value.contains("من الصح") && value.split(separator: " ").count >= 3)
+            || value.contains("عيوب معتقد") || value.contains("الرد علي معتقد")
+            || value.contains("مقارنه اديان") || value.contains("مقارنة أديان")
+        guard asksBelief else { return nil }
+        // درس أو اختبار في العقيدة من الكتب، لا مقارنة معتقدات.
+        if ["درس", "اختبرني", "علمني", "اختبار"]
+            .contains(where: { value.contains($0) }) { return nil }
+        // لا تلتقط سؤال عقيدة أهل السنة نفسه من الكتب مباشرة إن
+        // لم يطلب معتقد غيره أو الرد؛ «ما عقيدة أهل السنة» للكتب.
+        let ownCreed = ["اهل السنه", "السلف", "السلفيه", "عقيدتنا",
+                        "ديننا", "مذهبنا"]
+            .contains { value.contains($0) }
+        let wantsOther = ["يعتقد", "عيوب", "الرد", "من الصح",
+                          "مقارنه", "غيرنا", "غيرهم"]
+            .contains { value.contains($0) }
+        if ownCreed && !wantsOther { return nil }
+        var topic = original
+        for marker in ["ماذا يعتقد", "شنو يعتقد", "ما هي عقيدة",
+                       "ما عقيدة", "شنو عقيدة", "ما معتقد",
+                       "شنو معتقد", "معتقدات", "معتقد", "عقيدة",
+                       "عيوب معتقد", "الرد على معتقد", "من الصح",
+                       "مقارنة أديان", "مقارنه اديان"] {
+            if let range = topic.range(of: marker) {
+                topic = String(topic[range.upperBound...])
+                break
+            }
+        }
+        for tail in ["وما الرد من كتبي", "وما الرد", "شنو الرد",
+                     "وما عيوبها", "وما عيوبه", "من كتبي", "؟", "?"] {
+            topic = topic.replacingOccurrences(of: tail, with: "")
+        }
+        topic = topic.trimmingCharacters(
+            in: CharacterSet.whitespaces.union(
+                CharacterSet(charactersIn: "؟?،.:\"«»")))
+        if topic.isEmpty { return nil }
+        return topic
+    }
+
+    /// طلب نص آية مباشرة. القرآن نفسه غير مدمج حالياً لسبب
+    /// الحقوق/المصدر، فلا تُخترع آية ولا تُنسب للقرآن من الويب.
+    static func isQuranVerseRequest(normalized: String) -> Bool {
+        let value = normalized
+        let direct = ["هات ايه", "اذكر ايه", "نص الايه", "اكتب الايه",
+                      "اقرا ايه", "ايه عن", "ايه في", "ايات عن",
+                      "قال الله تعالي", "قال تعالى", "سورة",
+                      "سوره", "من القران", "في القران"]
+        // «سورة» وحدها قد تكون اسم كتاب؛ نطلب معها آية/نص/هات.
+        if value.contains("سوره") || value.contains("سورة") {
+            return ["ايه", "هات", "نص", "اقرا", "اكتب"]
+                .contains { value.contains($0) }
+        }
+        return direct.contains {
+            value.contains(LibraryStore.normalized($0))
+        }
+    }
+
     // MARK: مقارنة مصادر الويب: مؤكد ومختلف ورأي
 
     /// يلخص المصادر المقروءة بلا إعادة صياغة مخترعة: عددها
@@ -315,17 +390,24 @@ enum SheikhUniversal {
     /// تاريخ ووقت الجهاز: «شنو تاريخ اليوم» / «كم الساعة».
     static func dateAnswer(normalized: String) -> String? {
         let wantsDate = ["تاريخ اليوم", "شنو اليوم", "ما اليوم",
-                         "اي يوم", "أي يوم"]
-            .contains { normalized.contains($0) }
+                         "اي يوم", "أي يوم", "زماننا", "تاريخنا",
+                         "في اي سنه", "في أي سنة", "شنو تاريخنا"]
+            .contains { normalized.contains(LibraryStore.normalized($0)) }
+        let wantsPlace = ["مكاننا", "وين احنا", "اين نحن", "أين نحن"]
+            .contains { normalized.contains(LibraryStore.normalized($0)) }
         let wantsTime = ["كم الساعه", "كم الساعة", "الوقت الان",
                          "الوقت الآن"]
             .contains { normalized.contains($0) }
-        guard wantsDate || wantsTime else { return nil }
+        guard wantsDate || wantsTime || wantsPlace else { return nil }
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "ar")
         formatter.dateStyle = .full
         formatter.timeStyle = wantsTime ? .short : .none
-        return "يا شيخ، بحسب ساعة جهازك الآن: \(formatter.string(from: Date()))."
+        var answer = "يا شيخ، زماننا بحسب ساعة جهازك الآن: \(formatter.string(from: Date()))."
+        if wantsPlace {
+            answer += " أما مكاننا فلا أصل إلى موقع جهازك ولا أخمنه؛ قل لي مدينتك أو بلدك فأبحث عن حكامه ونظامه وقوانينه وأخباره الآن بمصادر، وإن قصدت العراق فقل «حكامنا» أو «نظام العراق» فأبحث حالياً لا من ذاكرة قديمة."
+        }
+        return answer
     }
 
     /// تلخيص استخراجي: «لخص هذا النص: …» يختار أهم الجمل

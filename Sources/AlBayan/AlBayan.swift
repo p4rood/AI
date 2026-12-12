@@ -450,6 +450,15 @@ private struct ConversationView: View {
                 }
             }
 
+            if let videoID = model.playingVideoID {
+                YouTubePlayerView(videoID: videoID,
+                                  title: model.playingVideoTitle) {
+                    model.playingVideoID = nil
+                    model.playingVideoTitle = nil
+                }
+                .padding(.horizontal, 12)
+                .padding(.top, 8)
+            }
             callPanel
             callButtons
             SheikhTextField(model: model, placeholder: "اسأل شيخ من كتبك أو أمره…",
@@ -586,6 +595,13 @@ private struct ConversationView: View {
                                 .font(.caption).foregroundStyle(.secondary)
                             if let url = record.url {
                                 HStack {
+                                    if let videoID = SheikhYouTube.videoID(
+                                        from: record.urlString) {
+                                        Button("شغّل بالمشغل الرسمي هنا") {
+                                            model.playingVideoID = videoID
+                                            model.playingVideoTitle = record.title
+                                        }
+                                    }
                                     Button("اعرض في شاشة الويب") {
                                         model.external.openBrowser(url)
                                         Task { await model.perform(.openWeb) }
