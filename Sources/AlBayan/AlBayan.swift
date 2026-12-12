@@ -69,14 +69,22 @@ private struct CommandBar: View {
                 Task { await model.handle(text) }
             }
             .disabled(command.trimmingCharacters(in: .whitespaces).isEmpty)
-            Button(model.voice.isListening ? "انتهيت" : "تكلّم") {
-                Task {
-                    if model.voice.isListening { model.voice.stopListening() }
-                    else { await model.voice.startListening() }
+            if model.voice.isLiveCall {
+                Text(model.voice.statusText).bold()
+                if model.voice.isSpeaking {
+                    Button("قاطع") { model.voice.stopSpeaking() }
                 }
-            }
-            if model.voice.isSpeaking {
-                Button("قاطع") { model.voice.stopSpeaking() }
+                Button("أنهِ المكالمة", role: .destructive) { model.voice.endLiveCall() }
+            } else {
+                Button("ابدأ المكالمة الحية") { model.voice.startLiveCall() }
+                    .disabled(model.voice.state == .thinking || model.voice.isListening)
+                Button(model.voice.isListening ? "انتهيت" : "تكلّم") {
+                    if model.voice.isListening { model.voice.stopListening() }
+                    else { model.voice.startListening() }
+                }
+                if model.voice.isSpeaking {
+                    Button("قاطع") { model.voice.stopSpeaking() }
+                }
             }
             if model.lastHidden != nil {
                 Button("تراجع") { model.undoHide() }
@@ -117,7 +125,7 @@ private struct HomeView: View {
             }
             Section("حدود صريحة") {
                 Text(Catalog.quranBlocker).font(.caption)
-                Text("الصوت تناوب: تستمع، ثم تبحث، ثم تنطق. ليس مكالمة فورية، ولا مقاطعة صوتية متزامنة؛ زر الإيقاف يقطع النطق.")
+                Text("المكالمة الحية بلا لمس بعد بدئها: استماع، فبحث في الكتب، فنطق، فعودة للاستماع. الميكروفون مغلق أثناء كلام الجهاز حتى لا يقاطع نفسه، فالمقاطعة حينها بزر.")
                     .font(.caption)
                 Text("التحكم داخل التطبيق فقط بأفعال معلنة، لا بنظام iPad.")
                     .font(.caption)
@@ -365,9 +373,15 @@ private struct ConversationView: View {
             if let status = model.store.searchStatus {
                 HStack { ProgressView(); Text(status).font(.caption) }.padding(.horizontal)
             }
-            if model.voice.isListening {
-                Text(model.voice.transcript.isEmpty ? "أستمع…" : model.voice.transcript)
-                    .font(.caption).padding(.horizontal)
+            if model.voice.isLiveCall || model.voice.state != .idle {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(model.voice.statusText).font(.headline)
+                    if model.voice.isListening, !model.voice.transcript.isEmpty {
+                        Text(model.voice.transcript).font(.caption)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal)
             }
             if let error = model.voice.errorMessage {
                 Text(error).font(.caption).foregroundStyle(.red).padding(.horizontal)
@@ -384,10 +398,14 @@ private struct ConversationView: View {
             }
             .padding(.horizontal)
             HStack {
-                Button(model.voice.isListening ? "أنهِ الكلام" : "تكلّم") {
-                    Task {
+                if model.voice.isLiveCall {
+                    Button("أنهِ المكالمة", role: .destructive) { model.voice.endLiveCall() }
+                } else {
+                    Button("ابدأ المكالمة الحية") { model.voice.startLiveCall() }
+                        .disabled(model.voice.state == .thinking || model.voice.isListening)
+                    Button(model.voice.isListening ? "أنهِ الكلام" : "تكلّم مرة") {
                         if model.voice.isListening { model.voice.stopListening() }
-                        else { await model.voice.startListening() }
+                        else { model.voice.startListening() }
                     }
                 }
                 Button("قاطع النطق") { model.voice.stopSpeaking() }
@@ -395,7 +413,7 @@ private struct ConversationView: View {
             }
             .buttonStyle(.borderedProminent)
             .padding()
-            Text("تناوب لا مكالمة فورية: كلامك، ثم بحث، ثم نطق أول مقطع. قد يخطئ التعرف والنطق في الأسماء والأسانيد.")
+            Text("بعد بدء المكالمة لا تحتاج لمساً: تكلّم واسكت نحو ثانية، فيبحث وينطق ثم يستمع مجدداً. البحث في كتب ضخمة قد يؤخر الجواب، والمقاطعة أثناء كلام الجهاز بزر. قد يخطئ التعرف والنطق في الأسماء والأسانيد.")
                 .font(.caption2).foregroundStyle(.secondary).padding(.bottom, 8)
         }
         .navigationTitle("المحادثة")

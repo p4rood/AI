@@ -128,7 +128,7 @@ final class AppModel: ObservableObject {
         voice.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
         voice.onTranscript = { [weak self] text in
-            Task { @MainActor in await self?.handle(text, speakAnswer: true) }
+            await self?.handle(text, speakAnswer: true)
         }
         messages = [ChatMessage(isUser: false, text:
             "حياك الله يا شيخ. أنا شيخ، عقل خاص في الكود: محلل عربي وبحث TF-IDF وحالة تطبيق، لا نموذج خارجي ولا أوزان. فهمي الحر أضيق من نموذج لغوي، ولست نموذج فتوى. أبحث في الكتب المثبتة فقط وأعرض مقاطعها بمراجعها، وأنفذ أوامر داخل التطبيق مثل: افتح المكتبة، افتح البخاري، افتح مسلم صفحة 10، ارجع، أوقف الصوت.")]
@@ -144,7 +144,7 @@ final class AppModel: ObservableObject {
         case .openPassage(let passage): path.append(.passage(passage))
         case .back: if !path.isEmpty { path.removeLast() }
         case .search(let query, let speakAnswer): await answer(query, speakAnswer: speakAnswer)
-        case .speak(let text): voice.speak(text)
+        case .speak(let text): await voice.speakAndWait(text)
         case .stopSpeaking: voice.stopSpeaking()
         case .requestImport(let category):
             importCategory = category
@@ -260,7 +260,7 @@ final class AppModel: ObservableObject {
                 isUser: false,
                 text: "يا شيخ، لم أجده في مكتبتك. لن أخترع جواباً من خارجها.",
                 hostilePassages: hostile))
-            if speakAnswer { voice.speak("يا شيخ، لم أجده في مكتبتك.") }
+            if speakAnswer { await voice.speakAndWait("يا شيخ، لم أجده في مكتبتك.") }
             return
         }
         let intent = PrivateBrain.intent(LibraryStore.normalized(query))
@@ -271,7 +271,7 @@ final class AppModel: ObservableObject {
                     ? PrivateBrain.lessonText(topic: query, passage: first)
                     : PrivateBrain.quizText(topic: query, passage: first),
                 passages: [first], hostilePassages: []))
-            if speakAnswer { voice.speak(String(first.text.prefix(800))) }
+            if speakAnswer { await voice.speakAndWait(String(first.text.prefix(800))) }
             return
         }
         messages.append(ChatMessage(
@@ -279,7 +279,7 @@ final class AppModel: ObservableObject {
             text: "يا شيخ، هذه مقاطع وجدتها في كتبك كما في مصادرها الرقمية، بلا شرح من عندي وبلا فتوى. النصوص الموسومة مؤقتة غير مدققة وليست الطبعات المطبوعة المرشحة.",
             passages: trusted, hostilePassages: hostile))
         if speakAnswer, let first = trusted.first {
-            voice.speak("\(first.bookTitle). \(first.locator). \(String(first.text.prefix(800)))")
+            await voice.speakAndWait("\(first.bookTitle). \(first.locator). \(String(first.text.prefix(800)))")
         }
     }
 
