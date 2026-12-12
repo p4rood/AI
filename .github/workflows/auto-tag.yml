@@ -1,0 +1,40 @@
+name: Auto tag
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: auto-tag
+  cancel-in-progress: false
+
+jobs:
+  tag:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Create next patch tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          latest="$(git tag --list '[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n 1 || true)"
+          if [ -z "$latest" ]; then
+            next="0.1.0"
+          else
+            IFS='.' read -r major minor patch <<< "$latest"
+            next="${major}.${minor}.$((patch + 1))"
+          fi
+          if git rev-parse "$next" >/dev/null 2>&1; then
+            echo "Tag $next already exists"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$next" -m "AlBayan $next"
+          git push origin "$next"
+          echo "Created $next"
