@@ -181,6 +181,9 @@ enum PrivateBrain {
             var forms: Set<String> = [token, plain, stem(token), stem(plain)]
             for key in [token, plain, stem(token), stem(plain)] {
                 if let mapped = dialect[key] { forms.formUnion(mapped) }
+                if let fixed = SheikhMind.typoFixes[key] {
+                    forms.insert(fixed)
+                }
             }
             for (key, values) in synonyms
             where forms.contains(key) || values.contains(where: { forms.contains($0) }) {
@@ -394,5 +397,555 @@ enum SheikhDialogue {
         // مطابقة كلمة كاملة أو بـ«ال» حتى لا تلتقط «دين» في «مدينة».
         let ws = Set(words(normalized))
         return religiousTerms.contains { ws.contains($0) || ws.contains("ال" + $0) || ws.contains("بال" + $0) }
+    }
+}
+
+// MARK: - عقل متعدد الأدوار (ترقية 23:14)
+//
+// ذاكرة محادثة دائمة على الجهاز + تحليل قصد أعمق + تخطيط بحث +
+// ترتيب أدلة وتحقق ذاتي + حوار عام متنوع + اختبار تكيفي.
+// كلها قواعد معلنة في الكود الخاص: لا نموذج لغوي، لا أوزان،
+// لا شرح ديني من خارج نصوص الكتب. فهمه الحر أضيق من نموذج
+// لغوي بصراحة، لكنه لا يرمي مقطعاً عشوائياً على كل كلام.
+
+/// ذاكرة المحادثة: موضوع وكيانات وآخر سؤال وجواب ومصادر
+/// وتصحيحات المستخدم وتفضيلاته الصريحة ومستوى الاختبار.
+/// تُحفظ على الجهاز وحده بسقوف صريحة، ولا تدخل مكتبة الدين.
+struct SheikhMemory: Codable {
+    var turns: [String] = []
+    var topic: String?
+    var entities: [String] = []
+    var lastQuestion: String?
+    var lastAnswer: String?
+    var lastSources: [String] = []
+    var corrections: [String] = []
+    var preferences: [String] = []
+    var quizLevel = 1
+    var quizScore = 0
+    var quizAsked = 0
+    var discussionTurn = 0
+
+    mutating func recordUser(_ text: String) {
+        turns.append("المستخدم: " + String(text.prefix(300)))
+        if turns.count > 40 { turns.removeFirst(turns.count - 40) }
+        lastQuestion = text
+        let found = SheikhMind.entities(from: text)
+        for entity in found where !entities.contains(entity) {
+            entities.append(entity)
+        }
+        if entities.count > 24 { entities.removeFirst(entities.count - 24) }
+    }
+    mutating func recordAssistant(_ text: String) {
+        turns.append("شيخ: " + String(text.prefix(300)))
+        if turns.count > 40 { turns.removeFirst(turns.count - 40) }
+        lastAnswer = String(text.prefix(600))
+    }
+    mutating func remember(topic newTopic: String, sources: [String]) {
+        topic = newTopic
+        if !sources.isEmpty { lastSources = Array(sources.prefix(10)) }
+    }
+    var prefersShort: Bool {
+        preferences.contains { $0.contains("مختصر") || $0.contains("قصير") }
+    }
+    var prefersLong: Bool {
+        preferences.contains { $0.contains("مفصل") || $0.contains("طويل") }
+    }
+}
+
+enum SheikhMind {
+
+    // MARK: تصحيح إملائي قريب معلن
+
+    static let typoFixes: [String: String] = [
+        "صلات": "صلاه", "الصلات": "الصلاه", "زكات": "زكاه",
+        "توحيذ": "توحيد", "حديثث": "حديث", "قرانن": "قران",
+        "حلاال": "حلال", "حرامم": "حرام", "يجوزز": "يجوز",
+        "اغانيي": "اغاني", "موسيقا": "موسيقي", "لحيت": "لحيه",
+        "حجااب": "حجاب", "رباا": "ربا", "شركك": "شرك",
+        "بدعت": "بدعه", "سنت": "سنه", "وضوءء": "وضوء",
+        "شلونج": "شلونك", "ناقشنيي": "ناقشني", "الدلييل": "الدليل",
+    ]
+
+    static var vocabulary: Set<String> {
+        var words = Set(SheikhDialogue.religiousTerms)
+        words.formUnion(PrivateBrain.synonyms.keys)
+        words.formUnion(PrivateBrain.dialect.keys)
+        words.formUnion(["حلال", "حرام", "يجوز", "حكم", "دليل", "ناقشني",
+                         "شلونك", "السلام", "عليكم", "الصلاه", "الزكاه",
+                         "التوحيد", "الحديث", "القران", "اللحيه", "الحجاب",
+                         "الغناء", "الاغاني", "الربا", "الشرك", "البدعه",
+                         "السنه", "الوضوء", "الصيام", "رمضان", "الطلاق",
+                         "النكاح", "الميراث", "الغيبه", "النميمه"])
+        return words
+    }
+
+    /// مسافة تحرير محدودة: 0 أو 1 أو أكثر (نرجع 2 سقفاً).
+    static func editDistanceAtMostOne(_ a: String, _ b: String) -> Bool {
+        let x = Array(a), y = Array(b)
+        if abs(x.count - y.count) > 1 { return false }
+        var i = 0, j = 0, edits = 0
+        while i < x.count && j < y.count {
+            if x[i] == y[j] { i += 1; j += 1; continue }
+            edits += 1
+            if edits > 1 { return false }
+            if x.count == y.count { i += 1; j += 1 }
+            else if x.count > y.count { i += 1 }
+            else { j += 1 }
+        }
+        if i < x.count || j < y.count { edits += 1 }
+        return edits <= 1
+    }
+
+    /// يصحح كلمة قريبة واحدة إن كان التصحيح وحيداً لا لبس فيه،
+    /// ويعلن ما صححه؛ الأسماء والكلمات القصيرة لا تُمَس.
+    static func corrected(_ normalized: String) -> (text: String, fixes: [String]) {
+        let vocab = vocabulary
+        var fixes: [String] = []
+        let out = SheikhDialogue.words(normalized).map { word -> String in
+            if let fixed = typoFixes[word] {
+                fixes.append("\(word)←\(fixed)"); return fixed
+            }
+            guard word.count >= 5, !vocab.contains(word) else { return word }
+            let near = vocab.filter {
+                abs($0.count - word.count) <= 1
+                    && editDistanceAtMostOne(word, $0)
+            }
+            if near.count == 1, let fixed = near.first {
+                fixes.append("\(word)←\(fixed)"); return fixed
+            }
+            return word
+        }
+        return (out.joined(separator: " "), fixes)
+    }
+
+    // MARK: كيانات وموضوع
+
+    static let entityStop: Set<String> = [
+        "شنو", "ليش", "شلون", "كيف", "ماذا", "ما", "هل", "من", "هو",
+        "هي", "في", "عن", "علي", "الي", "حكم", "يجوز", "حلال", "حرام",
+        "ناقشني", "هات", "الدليل", "اشرح", "اكثر", "يعني", "اريد",
+        "ابحث", "قل", "يا", "شيخ", "السلام", "عليكم", "واذا", "اذا",
+        "بس", "لا", "مو", "هذا", "هذه", "ذلك", "الفرق", "بين",
+    ]
+
+    static func entities(from text: String) -> [String] {
+        var seen: [String] = []
+        for word in SheikhDialogue.words(LibraryStore.normalized(text))
+        where word.count > 2 && !entityStop.contains(word) {
+            if !seen.contains(word) { seen.append(word) }
+            if seen.count >= 6 { break }
+        }
+        return seen
+    }
+
+    // MARK: تصحيح قصد وتفضيل صريح
+
+    /// «لا أقصد هذا، أقصد كذا» / «مو قصدي كذا، قصدي كذا»:
+    /// يرجع المقصود فعلاً ليُعالج، ويسجل التصحيح في الذاكرة.
+    static func correctionIntent(normalized: String,
+                                 original: String) -> String?? {
+        let markers = ["لا اقصد", "مو قصدي", "ما اقصد", "ليس قصدي",
+                       "غلط قصدي", "اقصد", "قصدي"]
+        guard markers.contains(where: { normalized.contains($0) }) else {
+            return nil
+        }
+        // المقصود بعد آخر «قصدي/أقصد» في النص الأصلي.
+        let words = original.components(
+            separatedBy: CharacterSet.whitespacesAndNewlines.union(
+                CharacterSet(charactersIn: "،,."))).filter { !$0.isEmpty }
+        var intended: [String] = []
+        for (index, word) in words.enumerated() {
+            let plain = LibraryStore.normalized(word)
+            if plain == "قصدي" || plain == "اقصد" {
+                intended = Array(words.dropFirst(index + 1))
+            }
+        }
+        let joined = intended.joined(separator: " ")
+            .trimmingCharacters(in: .whitespaces)
+        if joined.isEmpty || ["هذا", "هذه", "ذلك"].contains(
+            LibraryStore.normalized(joined)) {
+            return .some(nil) // تصحيح بلا مقصود: اسأل ولا تخمن
+        }
+        return .some(joined)
+    }
+
+    static func preferenceIntent(normalized: String) -> String? {
+        let rules: [(String, String)] = [
+            ("جواب قصير", "جواب مختصر قصير"),
+            ("جواب مختصر", "جواب مختصر قصير"),
+            ("اختصر", "جواب مختصر قصير"),
+            ("جواب طويل", "جواب مفصل طويل"),
+            ("فصل اكثر", "جواب مفصل طويل"),
+            ("باللهجه", "الكلام باللهجة العراقية"),
+            ("بالفصحي", "الكلام بالفصحى"),
+            ("اذكر المصدر دائما", "ذكر المصدر دائماً"),
+            ("دائما اذكر المصدر", "ذكر المصدر دائماً"),
+        ]
+        for (needle, value) in rules where normalized.contains(needle) {
+            return value
+        }
+        return nil
+    }
+
+    // MARK: تفكيك مركّب ومقارنة وشرط ونفي
+
+    /// سؤال مركّب → أجزاء مستقلة تُعالج واحداً واحداً بخطة معلنة.
+    static func splitCompound(original: String) -> [String] {
+        var pieces: [String] = []
+        var current = ""
+        for character in original {
+            if "؟?؛;".contains(character) {
+                pieces.append(current); current = ""
+            } else {
+                current.append(character)
+            }
+        }
+        pieces.append(current)
+        var parts: [String] = []
+        let joiners = [" وشنو ", " وما ", " وكيف ", " وليش ", " وهل ",
+                       " ومتى ", " ووين ", " ومن هو ", " وشنو حكم ",
+                       " ثم ", " وبعدين "]
+        for piece in pieces {
+            var rest = piece
+            var split = true
+            while split {
+                split = false
+                for joiner in joiners {
+                    if let range = rest.range(of: joiner) {
+                        let head = String(rest[..<range.lowerBound])
+                        let tail = String(rest[range.upperBound...])
+                        if head.split(separator: " ").count >= 2,
+                           tail.split(separator: " ").count >= 2 {
+                            parts.append(head)
+                            rest = (joiner == " ثم " || joiner == " وبعدين " ? "" : String(joiner.dropFirst(2))) + tail
+                            split = true
+                            break
+                        }
+                    }
+                }
+            }
+            parts.append(rest)
+        }
+        let cleaned = parts.map { part -> String in
+            var value = part.trimmingCharacters(
+                in: .whitespacesAndNewlines)
+            if value.hasPrefix("و") {
+                let rest = String(value.dropFirst())
+                if ["شنو", "ما ", "كيف", "ليش", "هل "]
+                    .contains(where: { rest.hasPrefix($0) }) {
+                    value = rest
+                }
+            }
+            return value
+        }.filter { $0.split(separator: " ").count >= 2 }
+        return (2...4).contains(cleaned.count) ? cleaned : []
+    }
+
+    /// «شنو الفرق بين X وY» → طرفا المقارنة كما كتبهما المستخدم.
+    static func comparison(normalized: String,
+                           original: String) -> (String, String)? {
+        guard normalized.contains("الفرق بين")
+            || normalized.contains("قارن بين")
+            || normalized.contains("مقارنه بين") else { return nil }
+        guard let range = original.range(of: "بين") else { return nil }
+        let rest = String(original[range.upperBound...])
+            .trimmingCharacters(in: CharacterSet.whitespaces.union(
+                CharacterSet(charactersIn: "؟?")))
+        let sides: [String]
+        if rest.contains(" وبين ") {
+            sides = rest.components(separatedBy: " وبين ")
+        } else if let last = rest.range(of: " و", options: .backwards) {
+            sides = [String(rest[..<last.lowerBound]),
+                     String(rest[last.upperBound...])]
+        } else {
+            return nil
+        }
+        let cleaned = sides.map {
+            $0.trimmingCharacters(in: .whitespaces)
+        }.filter { !$0.isEmpty }
+        return cleaned.count == 2 ? (cleaned[0], cleaned[1]) : nil
+    }
+
+    static func isConditional(_ normalized: String) -> Bool {
+        let words = SheikhDialogue.words(normalized)
+        return words.contains("اذا") || words.contains("واذا")
+            || normalized.contains("لو كان") || normalized.contains("ان كان")
+    }
+
+    static func hasNegation(_ normalized: String) -> Bool {
+        let words = Set(SheikhDialogue.words(normalized))
+        return !words.intersection(
+            ["لا", "ما", "مو", "ليس", "لم", "لن", "ميصير", "ماكو"]).isEmpty
+    }
+
+    // MARK: ضمائر ومتابعات وغموض
+
+    static let pronouns: Set<String> = [
+        "هو", "هي", "هذا", "هذه", "ذلك", "فيه", "فيها", "عنه", "عنها",
+        "منه", "منها", "له", "لها", "عليه", "عليها", "به", "بها", "هالشي",
+        "حكمه", "دليله", "معناه", "سببه", "حكمها", "دليلها",
+    ]
+
+    /// متابعة بضمير تُربط بآخر موضوع وكياناته بدل بحث أعمى.
+    static func resolvedFollowUp(normalized: String, original: String,
+                                 memory: SheikhMemory) -> String? {
+        let words = SheikhDialogue.words(normalized)
+        guard words.count <= 9,
+              !Set(words).intersection(pronouns).isEmpty,
+              let topic = memory.topic, !topic.isEmpty else { return nil }
+        return topic + " " + original
+    }
+
+    /// غموض حقيقي: ضمير بلا مرجع، أو كلام لا موضوع له ولا سياق.
+    static func ambiguity(normalized: String,
+                          memory: SheikhMemory) -> String? {
+        let words = SheikhDialogue.words(normalized)
+        if !Set(words).intersection(pronouns).isEmpty,
+           memory.topic == nil, words.count <= 6 {
+            return "تقصد منو أو شنو يا شيخ؟ ما عندنا موضوع سابق أرجع له. سمِّ الشيء باسمه وأجاوبك من مصدره."
+        }
+        return nil
+    }
+
+    // MARK: ترتيب أدلة الكتب وإزالة تكرار وتجميع وثقة
+
+    struct RankedEvidence {
+        let passage: DisplayPassage
+        let coverage: Double
+        let matched: [String]
+        var confidence: String {
+            coverage >= 0.8 ? "عالية" : coverage >= 0.5 ? "متوسطة" : "ضعيفة"
+        }
+    }
+
+    static func rank(_ passages: [DisplayPassage], query: String,
+                     cap: Int) -> (ranked: [RankedEvidence], omitted: Int) {
+        let tokens = LibraryStore.tokens(query)
+        let groups = PrivateBrain.queryGroups(tokens)
+        var scored: [RankedEvidence] = []
+        for passage in passages {
+            let haystack = LibraryStore.normalized(
+                passage.heading + " " + passage.text)
+            var matched: [String] = []
+            for (index, group) in groups.enumerated()
+            where group.contains(where: { haystack.contains($0) }) {
+                matched.append(tokens[index])
+            }
+            let coverage = groups.isEmpty ? 0
+                : Double(matched.count) / Double(groups.count)
+            scored.append(RankedEvidence(passage: passage,
+                                         coverage: coverage,
+                                         matched: matched))
+        }
+        scored.sort {
+            if $0.coverage != $1.coverage { return $0.coverage > $1.coverage }
+            return $0.matched.count > $1.matched.count
+        }
+        // إزالة التكرار: معرف واحد، أو بداية نص واحدة، أو تشابه
+        // مجموعات كلمات فوق 0.82 فهو المقطع نفسه تقريباً.
+        var unique: [RankedEvidence] = []
+        var seenIDs: Set<String> = []
+        var seenPrefixes: Set<String> = []
+        var tokenSets: [Set<String>] = []
+        for item in scored {
+            let normalizedText = LibraryStore.normalized(item.passage.text)
+            let prefix = String(normalizedText.prefix(140))
+            let set = Set(SheikhDialogue.words(normalizedText)
+                .filter { $0.count > 2 })
+            let duplicate = seenIDs.contains(item.passage.id)
+                || seenPrefixes.contains(prefix)
+                || tokenSets.contains { other in
+                    let union = set.union(other).count
+                    return union > 0
+                        && Double(set.intersection(other).count)
+                            / Double(union) > 0.82
+                }
+            if duplicate { continue }
+            seenIDs.insert(item.passage.id)
+            seenPrefixes.insert(prefix)
+            tokenSets.append(set)
+            unique.append(item)
+        }
+        // تنويع الكتب: جولة من كل كتاب قبل الثاني من الكتاب نفسه،
+        // فلا يحتكر كتاب واحد الجواب إن وُجدت أدلة في غيره.
+        var byBook: [String: [RankedEvidence]] = [:]
+        var bookOrder: [String] = []
+        for item in unique {
+            if byBook[item.passage.bookTitle] == nil {
+                bookOrder.append(item.passage.bookTitle)
+            }
+            byBook[item.passage.bookTitle, default: []].append(item)
+        }
+        var diversified: [RankedEvidence] = []
+        var round = 0
+        while diversified.count < unique.count {
+            var added = false
+            for book in bookOrder {
+                let items = byBook[book] ?? []
+                if round < items.count {
+                    diversified.append(items[round]); added = true
+                }
+            }
+            if !added { break }
+            round += 1
+        }
+        let kept = Array(diversified.prefix(max(1, cap)))
+        return (kept, max(0, unique.count - kept.count))
+    }
+
+    /// فحص ذاتي قبل الجواب: اقتباس معتمد وحده، بمعرف ونص وموضع،
+    /// بلا تكرار؛ ما فشل يُحذف ولا يُعرض.
+    static func selfCheck(_ ranked: [RankedEvidence]) -> [RankedEvidence] {
+        var seen: Set<String> = []
+        return ranked.filter { item in
+            let passage = item.passage
+            guard passage.category == .trusted,
+                  !passage.id.isEmpty, !passage.text.isEmpty,
+                  !passage.locator.isEmpty,
+                  !seen.contains(passage.id) else { return false }
+            seen.insert(passage.id)
+            return true
+        }
+    }
+
+    /// ملخص تجميعي أمين: ما تثبته النصوص هو لفظها المرفق حرفياً،
+    /// والملخص يصف التغطية والمرجع والثقة فقط، لا حكماً مخترعاً.
+    static func evidenceSummary(_ ranked: [RankedEvidence],
+                                omitted: Int,
+                                conditional: Bool) -> String {
+        guard let top = ranked.first else {
+            return "يا شيخ، لم أجده في مكتبتك. لن أخترع جواباً من خارجها."
+        }
+        var lines: [String] = []
+        if conditional {
+            lines.append("سؤالك شرطي يا شيخ، فانتبه لشرطك وطبّقه على لفظ النص كما هو؛ أنا لا أزيد حكماً على النص.")
+        }
+        lines.append("يا شيخ، رتبت أدلة كتبك وأزلت المكرر، وثقة أقوى مقطع \(top.confidence) (غطى \(top.matched.count) من كلمات سؤالك: \(top.matched.joined(separator: "، "))). ما يثبته كل مقطع هو نصه الحرفي المرفق بمرجعه، بلا شرح ديني من عندي وبلا فتوى:")
+        var counts: [String: Int] = [:]
+        var order: [String] = []
+        for item in ranked {
+            if counts[item.passage.bookTitle] == nil {
+                order.append(item.passage.bookTitle)
+            }
+            counts[item.passage.bookTitle, default: 0] += 1
+        }
+        for book in order {
+            let items = ranked.filter { $0.passage.bookTitle == book }
+            let locators = items.map { $0.passage.locator }
+                .joined(separator: "؛ ")
+            lines.append("• \(book): \(counts[book] ?? 0) مقطعاً (\(locators))، ثقة \(items.first?.confidence ?? "ضعيفة").")
+        }
+        if omitted > 0 {
+            lines.append("وحذفت \(omitted) مقطعاً مكرراً أو أضعف صلة. قل «اشرح أكثر» لعرض التالي، أو «درس» أعلّمك من أقواها، أو «اختبرني» أختبرك.")
+        } else {
+            lines.append("قل «هات الدليل» إن أردت إعادة أقواها، أو «درس» أو «اختبرني» في الموضوع نفسه.")
+        }
+        lines.append("النصوص الموسومة مؤقتة غير مدققة وليست الطبعات المطبوعة المرشحة.")
+        return lines.joined(separator: "\n")
+    }
+
+    // MARK: حوار عام متنوع
+
+    /// نقاش عام: يعكس كلام المستخدم ويسأل أسئلة ذات معنى بحسب
+    /// نوع الموضوع (خطة/قرار/شعور/فكرة)، ويتنوع مع الأدوار.
+    /// الوقائع تُطلب من الويب بمصادر، والدين من الكتب، بلا اختراع.
+    static func discussionReply(topic: String, userText: String,
+                                memory: SheikhMemory) -> String {
+        let value = LibraryStore.normalized(userText + " " + topic)
+        let turn = memory.discussionTurn
+        let prior = memory.topic.map {
+            $0 == topic ? "" : " وموضوعنا قبل كان «\($0)»؛ إن له صلة بهذا قل لي."
+        } ?? ""
+        if ["خطه", "مشروع", "ابدا", "دراسه", "شغل", "هدف", "اريد اسوي",
+            "شلون ابدي"].contains(where: { value.contains($0) }) {
+            let variants = [
+                "تمام يا شيخ، نخطط في «\(topic)» خطوة خطوة.\(prior) شنو النتيجة اللي تريد توصلها بالضبط، وشنو عندك الآن من وقت وإمكانات؟ وشنو أول عقبة تتوقعها؟ جاوبني وأرتب لك الخطوات بأولوياتها.",
+                "نكمل خطتك يا شيخ. شنو الخطوة الأصغر اللي تكدر تسويها اليوم في «\(topic)» بلا ما تنتظر الظروف الكاملة؟ وشنو اللي إذا صار تعرف أنك تقدمت فعلاً؟",
+                "خلينا نراجع «\(topic)» بصراحة: شنو سويت لحد الآن، وشنو توقف، وليش؟ من جوابك نحدد الخطوة الجاية وموعدها.",
+            ]
+            return variants[turn % variants.count]
+        }
+        if ["محتار", "اختار", "قرار", "لو اسوي", "ايهما", "افضل"]
+            .contains(where: { value.contains($0) }) {
+            let variants = [
+                "قرارك في «\(topic)» ما أخذه عنك يا شيخ، لكن نوزنه سوا: شنو الخيارات قدامك بالضبط، وشنو مكسب وخسارة كل واحد، وشنو الشيء اللي ما تتنازل عنه؟ وإذا احتجنا واقعة بحثت وقرأت المصادر.",
+                "شنو اللي يميل بيك لجهة في «\(topic)» وشنو اللي يخوفك منها؟ قل الاثنين بصراحة ونفكك القرار جزءاً جزءاً.",
+            ]
+            return variants[turn % variants.count]
+        }
+        if ["تعبان", "زعلان", "حزين", "فرحان", "مبسوط", "ضايج", "خايف",
+            "قلقان", "ملان", "مقهور"].contains(where: { value.contains($0) }) {
+            let variants = [
+                "سمعتك يا شيخ، وكلامك عن «\(topic)» ما أمر عليه مروراً. شنو صار بالضبط، ومن متى، وشنو أكثر شيء مثقل عليك هسه؟ احجي وأنا أسمعك، وإذا تريد كلام كتبك في حالك قل «هات الدليل».",
+                "أنا وياك يا شيخ. شنو اللي تحتاجه هسه أكثر: أحد يسمعك، لو نفكر بحل عملي، لو دليل من كتبك يثبتك؟ اختر وأمشي وياك.",
+            ]
+            return variants[turn % variants.count]
+        }
+        let variants = [
+            "نتناقش في «\(topic)» يا شيخ.\(prior) شنو موقفك أنت أولاً وشنو أقوى سبب عندك؟ وبعدها أسألك عن أضعف نقطة في موقفك حتى نختبره، لا حتى أجاملك.",
+            "نكمل في «\(topic)»: شنو المثال الواقعي اللي ببالك؟ المثال يكشف الفكرة أكثر من الكلام العام. وإذا دخلنا في حكم ديني فالدليل من كتبك، وإذا واقعة فمن الويب بمصادر.",
+            "طيب يا شيخ، شنو الذي لو ثبت غيّر رأيك في «\(topic)»؟ وشنو الذي لا يتغير عندك مهما صار؟ من هنا نعرف أصل الخلاف أو الاتفاق.",
+            "خلينا نفكك «\(topic)» لأجزاء: شنو تعريفك له، وشنو دليلك، وشنو نتيجته العملية عليك؟ ابدأ بالتعريف.",
+        ]
+        return variants[turn % variants.count]
+    }
+
+    // MARK: درس واختبار تكيفي من النص وحده
+
+    static func keywords(from text: String, limit: Int = 10) -> [String] {
+        var frequency: [String: Int] = [:]
+        for word in SheikhDialogue.words(LibraryStore.normalized(text))
+        where word.count > 3 && !entityStop.contains(word) {
+            frequency[word, default: 0] += 1
+        }
+        return Array(frequency.sorted {
+            if $0.value != $1.value { return $0.value > $1.value }
+            return $0.key < $1.key
+        }.prefix(limit).map { $0.key })
+    }
+
+    static func evaluateQuiz(answer: String,
+                             keywords: [String]) -> (matched: [String], ratio: Double) {
+        let value = LibraryStore.normalized(answer)
+        let matched = keywords.filter { value.contains($0) }
+        let ratio = keywords.isEmpty ? 0
+            : Double(matched.count) / Double(keywords.count)
+        return (matched, ratio)
+    }
+
+    static func adaptiveLesson(topic: String, passage: DisplayPassage,
+                               level: Int) -> String {
+        let task: String
+        switch level {
+        case 1:
+            task = "مستواك 1: اقرأ النص وحدد جملة الحكم أو الخبر كما هي، وانسخ أهم ثلاث كلمات منها."
+        case 2:
+            task = "مستواك 2: اقرأ النص ثم غطِّه وحاول تذكر لفظ الدليل وموضعه، ثم قارن بنفسك."
+        default:
+            task = "مستواك \(level): استخرج من النص وحده: القائل أو الراوي إن ذُكر، والحكم الذي يثبته، وحدّاً لا يتجاوزه النص، بلا زيادة من عندك."
+        }
+        return """
+        درس تكيفي في «\(topic)» من كتبك فقط (\(passage.bookTitle) — \(passage.locator)).
+        \(task)
+        قل «اختبرني في \(topic)» فأختبرك من هذا النص وأرفع مستواك أو أنزله بحسب جوابك، أو «اشرح أكثر» لمقطع آخر.
+        """
+    }
+
+    static func adaptiveQuiz(topic: String, passage: DisplayPassage,
+                             level: Int) -> String {
+        let question: String
+        switch level {
+        case 1:
+            question = "ما أهم جملة في النص؟ انسخها من ذاكرتك بعد قراءتها، واذكر اسم الكتاب."
+        case 2:
+            question = "من القائل أو الراوي إن ذُكر؟ وما الحكم الذي يثبته النص بلفظه؟"
+        default:
+            question = "ما الذي يثبته النص حرفياً، وما الذي لا يثبته فلا يجوز أن ننسبه إليه؟ اذكر الموضع أيضاً."
+        }
+        return """
+        اختبار تكيفي مستوى \(level) في «\(topic)». مرجعك الوحيد النص المرفق (\(passage.bookTitle) — \(passage.locator)).
+        \(question)
+        جاوب في المحادثة؛ أصحح بمطابقة كلمات جوابك مع كلمات النص وحده، لا من خارج كتبك، وأعدّل مستواك.
+        """
     }
 }

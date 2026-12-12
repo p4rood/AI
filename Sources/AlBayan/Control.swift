@@ -119,6 +119,21 @@ final class AppModel: ObservableObject {
     private(set) var lastTopicReligious = false
     private(set) var discussionTopic: String?
     private(set) var pendingClarification: String?
+    /// ذاكرة عقل متعددة الأدوار محفوظة على الجهاز وحده.
+    private(set) var memory: SheikhMemory = {
+        if let data = UserDefaults.standard.data(forKey: "sheikhMemory.v1"),
+           let saved = try? JSONDecoder().decode(SheikhMemory.self, from: data) {
+            return saved
+        }
+        return SheikhMemory()
+    }()
+    private var pendingQuiz: (topic: String, passageID: String,
+                              keywords: [String], level: Int)?
+    func saveMemory() {
+        if let data = try? JSONEncoder().encode(memory) {
+            UserDefaults.standard.set(data, forKey: "sheikhMemory.v1")
+        }
+    }
     @Published private(set) var visibleElementIDs: [String] = []
 
     // MARK: سجل الحالة المركزي
@@ -271,11 +286,83 @@ final class AppModel: ObservableObject {
         activity = .thinking
         defer { activity = nil }
         messages.append(ChatMessage(isUser: true, text: text))
+        memory.recordUser(text)
+        saveMemory()
         await route(text, speakAnswer: speakAnswer)
     }
 
     private func route(_ text: String, speakAnswer: Bool) async {
-        let value = LibraryStore.normalized(text)
+        let rawValue = LibraryStore.normalized(text)
+        let corrected = SheikhMind.corrected(rawValue)
+        let value = corrected.text
+        if !corrected.fixes.isEmpty {
+            note("فهمت كلامك يا شيخ وصححت إملاءً قريباً: \(corrected.fixes.joined(separator: "، ")). إن لم أقصد صوابك قل «لا أقصد هذا، قصدي كذا».")
+        }
+
+        // تصحيح قصد صريح يسبق كل شيء: المقصود يُعالج، لا الملغي.
+        if let correction = SheikhMind.correctionIntent(
+            normalized: value, original: text) {
+            if let intended = correction {
+                memory.corrections.append(
+                    "لا يقصد: \(memory.lastQuestion ?? text) ← يقصد: \(intended)")
+                if memory.corrections.count > 20 {
+                    memory.corrections.removeFirst(
+                        memory.corrections.count - 20)
+                }
+                saveMemory()
+                note("تمام يا شيخ، سجلت تصحيحك وألغيت فهمي السابق. أعالج مقصودك: «\(intended)».")
+                await route(intended, speakAnswer: speakAnswer)
+            } else {
+                await replyDialogue(
+                    "تمام يا شيخ، ما أقصد هذا. شنو قصدك بالضبط؟ قله بجملة كاملة وأعالجه فوراً، ولن أخمن.",
+                    speakAnswer: speakAnswer)
+            }
+            return
+        }
+
+        // تفضيل صريح يُحفظ ويُطبق، لا يُبحث عنه في الكتب.
+        if let preference = SheikhMind.preferenceIntent(normalized: value),
+           SheikhDialogue.words(value).count <= 9,
+           !SheikhDialogue.isReligious(value),
+           !value.contains("شنو"), !value.contains("حكم") {
+            if !memory.preferences.contains(preference) {
+                memory.preferences.append(preference)
+            }
+            saveMemory()
+            await replyDialogue(
+                "حاضر يا شيخ، سجلت تفضيلك: \(preference)، وأطبقه من الآن. تفضيلاتك المحفوظة: \(memory.preferences.joined(separator: "؛ ")).",
+                speakAnswer: speakAnswer)
+            return
+        }
+
+        // جواب اختبار تكيفي معلق: يصحح بمطابقة كلمات النص وحده.
+        if let quiz = pendingQuiz,
+           !value.contains("افتح"), !value.contains("ارجع"),
+           !value.contains("هات الدليل"), !value.contains("ناقشني"),
+           !value.contains("اختبرني"), !value.contains("درس"),
+           !value.contains("حكم"), !value.contains("يجوز"),
+           !value.contains("شنو"), !value.contains("ليش"),
+           !value.contains("من هو"),
+           SheikhDialogue.words(value).count >= 2 {
+            pendingQuiz = nil
+            let result = SheikhMind.evaluateQuiz(
+                answer: text, keywords: quiz.keywords)
+            memory.quizAsked += 1
+            if result.ratio >= 0.4 {
+                memory.quizScore += 1
+                memory.quizLevel = min(5, memory.quizLevel + 1)
+                note("أحسنت يا شيخ. جوابك طابق كلمات النص: \(result.matched.joined(separator: "، ")). رفعت مستواك إلى \(memory.quizLevel). قل «اختبرني في \(quiz.topic)» لسؤال أصعب من كتبك، أو «درس» لدرس جديد.")
+            } else {
+                memory.quizLevel = max(1, memory.quizLevel - 1)
+                note("جوابك ما طابق النص كفاية يا شيخ، وما أجاملك. الكلمات المفتاحية من النص نفسه: \(quiz.keywords.prefix(6).joined(separator: "، ")). نزلت مستواك إلى \(memory.quizLevel). اقرأ المقطع مرة ثانية وقل «اختبرني في \(quiz.topic)» فأعيد بمستوى أيسر.")
+            }
+            saveMemory()
+            if speakAnswer {
+                await voice.speakAndWait(
+                    messages.last(where: { !$0.isUser })?.text ?? "")
+            }
+            return
+        }
 
         // اختيار معلق من سؤال توضيح سابق.
         if let pending = pendingClarification {
@@ -296,6 +383,68 @@ final class AppModel: ObservableObject {
                 }
             }
             pendingClarification = nil // كلام جديد يلغي الاختيار المعلق
+        }
+
+        // سؤال مركّب: خطة معلنة ثم كل جزء بمساره الصحيح.
+        let parts = SheikhMind.splitCompound(original: text)
+        if parts.count >= 2 {
+            note("سؤالك مركّب يا شيخ، فككته إلى \(parts.count) أجزاء وأعالجها واحداً واحداً: " + parts.enumerated().map { "\($0.offset + 1). \($0.element)" }.joined(separator: " | "))
+            for part in parts {
+                await route(part, speakAnswer: speakAnswer)
+            }
+            return
+        }
+
+        // مقارنة: طرفان، ولكل طرف دليله؛ لا فرق مخترع من عندي.
+        if let sides = SheikhMind.comparison(normalized: value,
+                                             original: text) {
+            let religious = SheikhDialogue.isReligious(
+                LibraryStore.normalized(sides.0 + " " + sides.1))
+            if religious {
+                await answerComparison(sides.0, sides.1,
+                                       speakAnswer: speakAnswer)
+            } else {
+                discussionTopic = text
+                lastTopic = text
+                lastTopicReligious = false
+                memory.discussionTurn += 1
+                memory.remember(topic: text, sources: [])
+                saveMemory()
+                await replyDialogue(
+                    "نقارن «\(sides.0)» و«\(sides.1)» يا شيخ بلا اختراع: شنو وجه المقارنة اللي يهمك: التعريف، لو السبب، لو النتيجة العملية؟ وشنو موقفك أنت؟ وإذا تريد وقائع قل «من الويب» فأبحث وأقرأ المصادر لكل طرف.",
+                    speakAnswer: speakAnswer)
+            }
+            return
+        }
+
+        // غموض بلا مرجع: سؤال توضيح بدل تخمين أو مقطع عشوائي.
+        if let question = SheikhMind.ambiguity(normalized: value,
+                                               memory: memory) {
+            await replyDialogue(question, speakAnswer: speakAnswer)
+            return
+        }
+
+        // متابعة بضمير مربوطة بآخر موضوع وطبيعته.
+        if let resolved = SheikhMind.resolvedFollowUp(
+            normalized: value, original: text, memory: memory),
+           SheikhDialogue.classify(normalized: value, original: text) == nil,
+           !value.contains("افتح"), !value.contains("ارجع") {
+            note("ربطت كلامك بموضوعنا السابق «\(memory.topic ?? "")» يا شيخ.")
+            if lastTopicReligious {
+                await answer(resolved, speakAnswer: speakAnswer)
+            } else if discussionTopic != nil {
+                memory.discussionTurn += 1
+                saveMemory()
+                await replyDialogue(
+                    SheikhMind.discussionReply(
+                        topic: memory.topic ?? resolved, userText: text,
+                        memory: memory),
+                    speakAnswer: speakAnswer)
+            } else {
+                await answerWeb(resolved, original: resolved,
+                                speakAnswer: speakAnswer)
+            }
+            return
         }
 
         if let dialogue = SheikhDialogue.classify(normalized: value, original: text) {
@@ -410,8 +559,13 @@ final class AppModel: ObservableObject {
         discussionTopic = text
         lastTopic = text
         lastTopicReligious = false
+        memory.discussionTurn += 1
+        memory.remember(topic: text, sources: [])
+        saveMemory()
         await replyDialogue(
-            "فهمت عليك يا شيخ، تحجي عن «\(text)». شنو موقفك منه وشنو أسبابك؟ وإذا تريد نوصل لنتيجة: قل «ناقشني» فنتناقش، أو «من الكتب» فأجيب الدليل من مكتبتك، أو «من الويب» فأبحث وأقرأ المصادر بنفسي.",
+            SheikhMind.discussionReply(topic: text, userText: text,
+                                       memory: memory)
+                + " وإذا تريد حكماً فقل «من الكتب»، وإذا واقعة فقل «من الويب».",
             speakAnswer: speakAnswer)
     }
 
@@ -432,10 +586,14 @@ final class AppModel: ObservableObject {
         lastTopicReligious = SheikhDialogue.isReligious(
             LibraryStore.normalized(topic))
         let source = lastTopicReligious
-            ? "وإذا اختلفنا فالحكم للدليل من كتبك، قل «هات الدليل» فأجيبه بنصه ومرجعه"
-            : "وإذا احتجنا واقعة بحثت وقرأت المصادر بنفسي وعرضتها عليك"
+            ? "وإذا اختلفنا فالحكم للدليل من كتبك، قل «هات الدليل» فأجيبه بنصه ومرجعه."
+            : "وإذا احتجنا واقعة بحثت وقرأت المصادر بنفسي وعرضتها عليك."
+        memory.discussionTurn += 1
+        memory.remember(topic: topic, sources: [])
+        saveMemory()
         await replyDialogue(
-            "تمام يا شيخ، نتناقش في «\(topic)». شنو رأيك أنت أولاً وشنو أسبابك؟ \(source).",
+            SheikhMind.discussionReply(topic: topic, userText: topic,
+                                       memory: memory) + " " + source,
             speakAnswer: speakAnswer)
     }
 
@@ -502,16 +660,27 @@ final class AppModel: ObservableObject {
                     speakAnswer: speakAnswer)
             }
         case .feelings(let said):
+            discussionTopic = said
+            lastTopic = said
+            lastTopicReligious = false
+            memory.discussionTurn += 1
+            memory.remember(topic: said, sources: [])
+            saveMemory()
             await replyDialogue(
-                "سمعتك يا شيخ: «\(said)». احجي لي أكثر: شنو صار وشنو اللي ببالك؟ أنا أسمعك ونتناقش، وإذا تريد كلام كتبك في حالك قل «هات الدليل» فأبحث فيها، وإذا تريد واقعة من الويب قلها.",
+                SheikhMind.discussionReply(topic: said, userText: said,
+                                           memory: memory),
                 speakAnswer: speakAnswer)
         case .confession(let query):
             note("يا شيخ، ما أجاملك في دينك ولا أميّع الحكم. هذا كلام كتبك بنصه، اقرأه وارجع:")
             await answer(query, speakAnswer: speakAnswer)
         case .ack:
             if let topic = discussionTopic {
+                memory.discussionTurn += 1
+                saveMemory()
                 await replyDialogue(
-                    "تمام يا شيخ. نكمل في «\(topic)»: شنو النقطة اللي بعدها عندك، لو تريد الدليل؟",
+                    SheikhMind.discussionReply(topic: topic,
+                                               userText: original,
+                                               memory: memory),
                     speakAnswer: speakAnswer)
             } else {
                 await replyDialogue(
@@ -582,6 +751,8 @@ final class AppModel: ObservableObject {
 
     private func note(_ text: String) {
         messages.append(ChatMessage(isUser: false, text: text))
+        memory.recordAssistant(text)
+        saveMemory()
     }
 
     /// بحث ويب بمراحل ظاهرة صادقة: بحث ثم قراءة مصادر، ثم يختفي المؤشر.
@@ -626,9 +797,15 @@ final class AppModel: ObservableObject {
                 ? "أما الحكم الديني فلم أجده في مكتبتك، ولن آخذه من الويب."
                 : "أما الحكم الديني فمن مقاطع كتبك المرفقة وحدها، لا من الويب.")
         }
+        memory.remember(topic: query,
+                        sources: outcome.records.map {
+                            "\($0.title) — \($0.urlString)" })
+        saveMemory()
         messages.append(ChatMessage(isUser: false, text: lines.joined(separator: "\n"),
                                     passages: passages,
                                     externalRecords: outcome.records))
+        memory.recordAssistant(lines.joined(separator: "\n"))
+        saveMemory()
         if speakAnswer {
             if outcome.records.isEmpty {
                 await voice.speakAndWait("يا شيخ، بحثت في الويب ولم أجد نتيجة كافية، ولن أخترع جواباً.")
@@ -642,6 +819,46 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// مقارنة دينية: دليل كل طرف من الكتب وحده، مرتباً بلا تكرار،
+    /// والفرق يُقرأ من النصين الحرفيين لا من شرح مخترع.
+    private func answerComparison(_ first: String, _ second: String,
+                                  speakAnswer: Bool) async {
+        lastTopic = "\(first) و\(second)"
+        lastTopicReligious = true
+        isAnswering = true
+        defer { isAnswering = false; activity = nil }
+        var allPassages: [DisplayPassage] = []
+        var lines = ["يا شيخ، أقارن من كتبك وحدها: «\(first)» و«\(second)». الفرق يقرأ من لفظ النصين المرفقين، لا أخترع فرقاً من عندي:"]
+        for side in [first, second] {
+            let found = await store.search(side, category: .trusted,
+                                           onBook: { [weak self] title in
+                                               self?.activity = .searchingBook(title)
+                                           })
+            activity = .verifying
+            let ranked = SheikhMind.selfCheck(
+                SheikhMind.rank(found, query: side, cap: 3).ranked)
+            if ranked.isEmpty {
+                lines.append("• «\(side)»: لم أجده في مكتبتك.")
+            } else {
+                lines.append("• «\(side)»: \(ranked.count) مقطعاً، ثقة أقواها \(ranked[0].confidence)، من \(ranked[0].passage.bookTitle) — \(ranked[0].passage.locator).")
+                allPassages.append(contentsOf: ranked.map { $0.passage })
+            }
+        }
+        lastResults = allPassages
+        memory.remember(topic: lastTopic ?? first,
+                        sources: allPassages.map {
+                            "\($0.bookTitle) — \($0.locator)" })
+        saveMemory()
+        messages.append(ChatMessage(isUser: false,
+                                    text: lines.joined(separator: "\n"),
+                                    passages: allPassages))
+        memory.recordAssistant(lines.joined(separator: "\n"))
+        saveMemory()
+        if speakAnswer {
+            await voice.speakAndWait(lines.joined(separator: " "))
+        }
+    }
+
     private func answer(_ query: String, speakAnswer: Bool) async {
         lastTopic = query
         lastTopicReligious = true
@@ -652,35 +869,62 @@ final class AppModel: ObservableObject {
                                          onBook: { [weak self] title in
                                              self?.activity = .searchingBook(title)
                                          })
-        lastResults = trusted
         activity = .executing("أفحص خانة الكتب المعادية للتحذير…")
         let hostile = await store.search(query, category: .hostile)
         activity = .verifying
-        if trusted.isEmpty {
+        // ترتيب أدلة وإزالة تكرار وتجميع بحسب الكتاب وفحص ذاتي
+        // للمعرفات والعزل قبل أي عرض؛ الضعيف المكرر لا يُرمى عليك.
+        let cap = memory.prefersShort ? 3 : memory.prefersLong ? 8 : 6
+        let rankedResult = SheikhMind.rank(trusted, query: query, cap: cap)
+        let ranked = SheikhMind.selfCheck(rankedResult.ranked)
+        let passages = ranked.map { $0.passage }
+        lastResults = passages
+        memory.remember(topic: query,
+                        sources: passages.map {
+                            "\($0.bookTitle) — \($0.locator)" })
+        saveMemory()
+        if passages.isEmpty {
             messages.append(ChatMessage(
                 isUser: false,
-                text: "يا شيخ، لم أجده في مكتبتك. لن أخترع جواباً من خارجها.",
+                text: "يا شيخ، لم أجده في مكتبتك. لن أخترع جواباً من خارجها. جرّب كلمات أقرب للفظ الكتب أو حدد الموضوع، وإن قصدت غيره قل «لا أقصد هذا، قصدي كذا».",
                 hostilePassages: hostile))
+            memory.recordAssistant("لم أجده في مكتبتك: \(query)")
+            saveMemory()
             if speakAnswer { await voice.speakAndWait("يا شيخ، لم أجده في مكتبتك.") }
             return
         }
         let intent = PrivateBrain.intent(LibraryStore.normalized(query))
-        if intent != .question, let first = trusted.first {
-            messages.append(ChatMessage(
-                isUser: false,
-                text: intent == .lesson
-                    ? PrivateBrain.lessonText(topic: query, passage: first)
-                    : PrivateBrain.quizText(topic: query, passage: first),
-                passages: [first], hostilePassages: []))
-            if speakAnswer { await voice.speakAndWait(String(first.text.prefix(800))) }
+        if intent != .question, let first = passages.first {
+            let text = intent == .lesson
+                ? SheikhMind.adaptiveLesson(topic: query, passage: first,
+                                            level: memory.quizLevel)
+                : SheikhMind.adaptiveQuiz(topic: query, passage: first,
+                                          level: memory.quizLevel)
+            if intent == .quiz {
+                pendingQuiz = (topic: query, passageID: first.id,
+                               keywords: SheikhMind.keywords(from: first.text),
+                               level: memory.quizLevel)
+            }
+            messages.append(ChatMessage(isUser: false, text: text,
+                                        passages: [first],
+                                        hostilePassages: []))
+            memory.recordAssistant(text)
+            saveMemory()
+            if speakAnswer { await voice.speakAndWait(text) }
             return
         }
-        messages.append(ChatMessage(
-            isUser: false,
-            text: "يا شيخ، هذه مقاطع وجدتها في كتبك كما في مصادرها الرقمية، بلا شرح من عندي وبلا فتوى. النصوص الموسومة مؤقتة غير مدققة وليست الطبعات المطبوعة المرشحة.",
-            passages: trusted, hostilePassages: hostile))
-        if speakAnswer, let first = trusted.first {
-            await voice.speakAndWait("\(first.bookTitle). \(first.locator). \(String(first.text.prefix(800)))")
+        let summary = SheikhMind.evidenceSummary(
+            ranked, omitted: rankedResult.omitted,
+            conditional: SheikhMind.isConditional(
+                LibraryStore.normalized(query)))
+        messages.append(ChatMessage(isUser: false, text: summary,
+                                    passages: passages,
+                                    hostilePassages: hostile))
+        memory.recordAssistant(summary)
+        saveMemory()
+        if speakAnswer, let first = passages.first {
+            await voice.speakAndWait(
+                "\(first.bookTitle). \(first.locator). \(String(first.text.prefix(800)))")
         }
     }
 
