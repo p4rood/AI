@@ -453,11 +453,9 @@ struct ExternalWebView: View {
             }
             Section("بحث واقعي") {
                 SheikhTextField(model: model, placeholder: "شخص، حاكم، قانون، حدث…",
-                                text: $query, vertical: true, onSearchBooks: searchBooks)
-                Button("ابحث واقرأ بنفسك يا شيخ") {
-                    let text = query
-                    Task { _ = await model.searchExternal(text) }
-                }
+                                text: $query, vertical: true, onSearchBooks: searchBooks,
+                                onSubmit: searchWeb, sendDisabled: external.isSearching)
+                Button("ابحث واقرأ بنفسك يا شيخ") { searchWeb() }
                 .disabled(query.trimmingCharacters(in: .whitespaces).isEmpty || external.isSearching)
                 SheikhActivityView(model: model)
                 if let status = external.status { Text(status).font(.caption) }
@@ -487,9 +485,18 @@ struct ExternalWebView: View {
         .navigationTitle("الويب للوقائع")
     }
 
+    private func searchWeb() {
+        let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, !external.isSearching else { return }
+        query = ""
+        Task { _ = await model.searchExternal(text) }
+    }
+
     /// زر «ابحث في الكتب» في شريط الكيبورد: السؤال نفسه إلى كتب شيخ لا الويب.
     private func searchBooks() {
-        let text = query
+        let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        query = ""
         Task {
             await model.perform(.openConversation)
             await model.handle(text)

@@ -19,6 +19,8 @@ final class VoiceController: NSObject, ObservableObject, AVSpeechSynthesizerDele
     @Published private(set) var state = VoiceState.idle
     @Published private(set) var isLiveCall = false
     @Published private(set) var transcript = ""
+    /// نص ما ينطقه شيخ الآن، ليظهر في مكان المكالمة فلا صمت غامض.
+    @Published private(set) var spokenText = ""
     @Published var errorMessage: String?
 
     /// يجب أن تنتهي المعالجة بعد انتهاء أي نطق تطلبه، حتى تكون عودة
@@ -94,6 +96,11 @@ final class VoiceController: NSObject, ObservableObject, AVSpeechSynthesizerDele
             errorMessage = "تعذّر بدء جلسة المكالمة: \(error.localizedDescription)"
             return
         }
+
+        guard isLiveCall else { return }
+        // تحية منطوقة بعد نجاح الأذونات والجلسة، ثم الاستماع.
+        // الميكروفون لم يبدأ بعد، فلا يسمع الجهاز تحيته.
+        await speakAndWait("السلام عليكم يا شيخ، أنا أسمعك، تفضل")
 
         var emptyFailures = 0
         while isLiveCall {
@@ -184,6 +191,7 @@ final class VoiceController: NSObject, ObservableObject, AVSpeechSynthesizerDele
 
     private func listenForUtterance() async -> String? {
         transcript = ""
+        spokenText = ""
         recognitionFailure = nil
         turnID += 1
         let turn = turnID
@@ -301,6 +309,7 @@ final class VoiceController: NSObject, ObservableObject, AVSpeechSynthesizerDele
             .max { $0.quality.rawValue < $1.quality.rawValue }
             ?? AVSpeechSynthesisVoice(language: "ar-SA")
         utterance.rate = AVSpeechUtteranceDefaultSpeechRate
+        spokenText = clean
         state = .speaking
         await withCheckedContinuation { continuation in
             speechContinuation = continuation

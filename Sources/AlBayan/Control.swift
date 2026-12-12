@@ -97,6 +97,8 @@ final class AppModel: ObservableObject {
     @Published var importCategory = BookCategory.trusted
     @Published var pendingDelete: DeleteRequest?
     @Published var isAnswering = false
+    /// كيبورد CivilBoard واحد فقط في التطبيق كله: معرف الحقل المفتوح.
+    @Published var activeKeyboardID: String?
     @Published private(set) var activity: SheikhActivity?
 
     /// ما يُعرض فعلاً: الاستماع والنطق من الصوت نفسه أولاً، ثم مرحلة

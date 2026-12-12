@@ -157,6 +157,9 @@ struct GlobalKeyboardView: View {
     var showsFormatBar: Bool = true
     /// يُمنع الإملاء أثناء المكالمة الحية أو استماع شيخ أو نطقه حتى لا يتعارض الميكروفون.
     var dictationEnabled: Bool = true
+    /// مواضع الإرسال: Enter يرسل النص غير الفارغ بدل إدراج سطر جديد،
+    /// دون تغيير تخطيط المفاتيح. وضع المعادلة يبقى على سلوكه.
+    var onSubmit: (() -> Void)? = nil
     let onDone: () -> Void
 
     @AppStorage("CivilBoard.KeyboardArabic") private var isArabic = true
@@ -559,7 +562,12 @@ struct GlobalKeyboardView: View {
         case "mic": if dictationEnabled { dictation.toggle(arabic: isArabic) { applyDictation($0, final: $1) } }
         case "arrow.uturn.backward": (UIResponder.focused as? CustomTextView)?.undoTyping()
         case "arrow.uturn.forward": (UIResponder.focused as? CustomTextView)?.redoTyping()
-        case "return": insert("\n")
+        case "return":
+            if let onSubmit {
+                if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { onSubmit() }
+            } else {
+                insert("\n")
+            }
         case "arrow.right.to.line": insert("\t")
         case "keyboard.chevron.compact.down": onDone()
         case "", "gap": break
