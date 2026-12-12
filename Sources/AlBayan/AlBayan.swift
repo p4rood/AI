@@ -97,6 +97,7 @@ private struct CommandBar: View {
     @State private var command = ""
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
+            Group {
             SheikhActivityView(model: model)
             if model.voice.isLiveCall || model.voice.errorMessage != nil {
                 VStack(alignment: .leading, spacing: 2) {
@@ -136,11 +137,13 @@ private struct CommandBar: View {
                 Button("تراجع") { model.undoHide() }
             }
             }
+            }
+            .padding(.horizontal, 8)
             SheikhTextField(model: model, placeholder: "أمر: افتح البخاري، احذف هذه الصفحة…",
                             text: $command, onSearchBooks: execute, onSubmit: execute)
         }
         .font(.caption)
-        .padding(8)
+        .padding(.vertical, 8)
         .background(.bar)
     }
 
@@ -294,6 +297,7 @@ private struct CatalogBookView: View {
                             SheikhTextField(model: model, placeholder: "صفحة رقمية",
                                             text: $pageText, showsReligiousStrip: false,
                                             onSubmit: { openPage(book) })
+                                .listRowInsets(EdgeInsets())
                             Button("افتح") { openPage(book) }
                         }
                         if let note { Text(note).font(.caption).foregroundStyle(.red) }
@@ -451,7 +455,6 @@ private struct ConversationView: View {
             SheikhTextField(model: model, placeholder: "اسأل شيخ من كتبك أو أمره…",
                             text: $input, vertical: true, onSearchBooks: send,
                             onSubmit: send, sendDisabled: model.isAnswering)
-                .padding(.horizontal, 12)
                 .padding(.top, 8)
                 .padding(.bottom, 10)
         }
@@ -667,7 +670,7 @@ struct SheikhTextField: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .center, spacing: 6) {
             HStack(alignment: .bottom, spacing: 8) {
                 if let onSubmit {
                     Button { onSubmit() } label: {
@@ -710,13 +713,16 @@ struct SheikhTextField: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel(placeholder)
             }
+            .padding(.horizontal, 12)
             if keyboardShown {
-                if showsReligiousStrip { religiousStrip }
+                if showsReligiousStrip { religiousStrip.padding(.horizontal, 12) }
                 GlobalKeyboardView(text: $text, title: placeholder, usesBindingOnly: true,
                                    showsFormatBar: false, dictationEnabled: dictationEnabled,
                                    onSubmit: onSubmit) {
                     model.activeKeyboardID = nil
                 }
+                .frame(maxWidth: .infinity)
+                .layoutPriority(2)
             }
         }
     }

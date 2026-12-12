@@ -303,12 +303,19 @@ struct GlobalKeyboardView: View {
                     .zIndex(activeRow == index ? 1 : 0)
                 }
             }
+            .frame(width: proxy.size.width, height: designHeight * s, alignment: .top)
         }
+        // العرض الكامل أولاً: بلا fixedSize كان aspectRatio(.fit) ينكمش
+        // عرضاً حين يقيد الأب الارتفاع (محادثة + أزرار مكالمة)، فظهر
+        // الكيبورد في ثلثي الشاشة. الآن يأخذ العرض المعروض كله وارتفاعه
+        // منه، ومنطقة المحادثة القابلة للتمرير هي التي تتقلص لا الكيبورد.
+        .frame(maxWidth: .infinity)
         .aspectRatio(2576.0 / designHeight, contentMode: .fit)
+        .fixedSize(horizontal: false, vertical: true)
         .background(Color(uiColor: .systemGray5))
         .ignoresSafeArea(.container, edges: .horizontal)
         .environment(\.layoutDirection, .leftToRight)
-        .layoutPriority(1)
+        .layoutPriority(2)
         .onDisappear { dictation.stop() }
         .onChange(of: dictationEnabled) { _, enabled in
             if !enabled { dictation.stop() }

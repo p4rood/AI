@@ -148,3 +148,172 @@ enum PrivateBrain {
         """
     }
 }
+
+/// طبقة قصد الحوار: تسبق الأوامر والكتب والويب، فالتحية تُردّ تحية
+/// ولا تُبحث في الكتب عن كلمة «سلام». قواعد معلنة في الكود الخاص،
+/// لا نموذج لغوي: حوارها الحر محدود بصراحة، لكنها ليست محرك بحث
+/// يرمي مقاطع على كل كلام. التصنيف: حوار، متابعة لسياق، أو nil
+/// فيتولى بعده أمر التطبيق أو سؤال الكتب أو واقعة الويب.
+enum SheikhDialogue {
+    enum Kind {
+        case greeting, greetingWithQuestion(String), howAreYou, thanks
+        case farewell, identity, capabilities, call, apology, praise
+        case discuss(String?), opinion(String?), feelings(String)
+        case confession(String), ack
+        case followUpEvidence, followUpMore, followUpWhy, followUpMeaning
+        case followUpAbout(String)
+    }
+    struct Result { let kind: Kind }
+
+    static func words(_ normalized: String) -> [String] {
+        normalized.components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }
+    }
+
+    /// موضوع بعد «في/عن/بخصوص» من النص الأصلي كما كتبه المستخدم.
+    static func topicAfter(_ markers: [String], normalized: String,
+                           original: String) -> String? {
+        let nWords = words(normalized)
+        let oWords = original.components(
+            separatedBy: CharacterSet.whitespacesAndNewlines.union(
+                CharacterSet(charactersIn: "؟?،."))).filter { !$0.isEmpty }
+        for (index, word) in nWords.enumerated() where markers.contains(word) {
+            guard index + 1 < oWords.count else { return nil }
+            var topicWords = Array(oWords[(index + 1)...])
+            if let first = topicWords.first, first.hasPrefix("بال"),
+               first.count > 4 {
+                topicWords[0] = String(first.dropFirst())
+            }
+            let topic = topicWords.joined(separator: " ")
+                .trimmingCharacters(in: .whitespaces)
+            return topic.isEmpty ? nil : topic
+        }
+        return nil
+    }
+
+    static func classify(normalized value: String, original: String) -> Result? {
+        let ws = words(value)
+        let short = ws.count <= 7
+        func has(_ phrases: [String]) -> Bool { phrases.contains { value.contains($0) } }
+
+        // متابعات السياق أولاً: قصيرة وتعتمد على آخر موضوع.
+        if short, has(["هات الدليل", "وين الدليل", "اعطني الدليل", "جيب الدليل",
+                       "من وين جبت", "مصدرك"]) || value == "الدليل" {
+            return Result(kind: .followUpEvidence)
+        }
+        if short, has(["شنو قصدك", "ماذا تقصد", "يعني شنو", "ما فهمت",
+                       "مفهمت", "اشرح قصدك", "وضح قصدك"]) {
+            return Result(kind: .followUpMeaning)
+        }
+        if short, has(["اشرح اكثر", "زدني", "تفصيل اكثر", "وضح اكثر",
+                       "كمل كلامك"]) || value == "كمل" || value == "واصل" {
+            return Result(kind: .followUpMore)
+        }
+        if short, ["ليش", "لماذا", "ليش هيك", "ليش هيج", "شنو السبب",
+                   "ما السبب"].contains(value) || has(["ليش يعني"]) {
+            return Result(kind: .followUpWhy)
+        }
+        if has(["وماذا عن", "ماذا عن", "وشنو عن", "وش عن", "طيب وشنو عن"]),
+           let topic = topicAfter(["عن"], normalized: value, original: original) {
+            return Result(kind: .followUpAbout(topic))
+        }
+
+        // اعتراف ديني صريح: الحكم من الكتب بجرأة، لا مواساة فارغة.
+        if has(["ما اصلي", "لا اصلي", "تركت الصلاه", "ما يصلي"]) {
+            return Result(kind: .confession("حكم تارك الصلاة"))
+        }
+        if has(["ما اصوم", "لا اصوم", "تركت الصيام"]) {
+            return Result(kind: .confession("حكم ترك صيام رمضان"))
+        }
+
+        // تحية: وحدها تُردّ، ومعها سؤال تُردّ ثم يُعالج السؤال.
+        let greeting = has(["السلام عليكم", "سلام عليكم", "مرحبا",
+                            "اهلا وسهلا", "صباح الخير", "مساء الخير",
+                            "حياك الله", "هلا والله"]) || value == "سلام"
+            || value == "هلا"
+        if greeting {
+            let questionWords = ["حكم", "يجوز", "حلال", "حرام", "من هو",
+                                 "ما هو", "كيف", "لماذا", "ليش", "شنو",
+                                 "افتح", "ابحث", "ناقشني", "علمني"]
+            if short || !has(questionWords) { return Result(kind: .greeting) }
+            var rest = original
+            for prefix in ["السلام عليكم ورحمة الله وبركاته", "السلام عليكم",
+                           "سلام عليكم", "مرحبا", "أهلا وسهلا", "اهلا وسهلا",
+                           "صباح الخير", "مساء الخير", "حياك الله"] {
+                if let range = rest.range(of: prefix) {
+                    rest.removeSubrange(range)
+                    break
+                }
+            }
+            let cleaned = rest.trimmingCharacters(
+                in: CharacterSet.whitespacesAndNewlines.union(
+                    CharacterSet(charactersIn: "،,.")))
+            return cleaned.isEmpty ? Result(kind: .greeting)
+                : Result(kind: .greetingWithQuestion(cleaned))
+        }
+        if short, has(["شلونك", "شخبارك", "كيف حالك", "كيفك", "اخبارك",
+                       "عامل ايه", "شو اخبارك", "شلون صحتك"]) {
+            return Result(kind: .howAreYou)
+        }
+        if short, has(["شكرا", "بارك الله فيك", "ممنون", "تسلم", "جزاك الله"]) {
+            return Result(kind: .thanks)
+        }
+        if short, has(["مع السلامه", "الي اللقاء", "تصبح علي خير",
+                       "في امان الله"]) || value == "باي" {
+            return Result(kind: .farewell)
+        }
+        if short, has(["من انت", "شنو انت", "عرف بنفسك", "ما اسمك",
+                       "اسمك شنو", "انت منو"]) {
+            return Result(kind: .identity)
+        }
+        if short, has(["ماذا تستطيع", "شنو تكدر", "شو بتقدر", "ما قدراتك",
+                       "شنو تسوي", "ماذا تفعل", "كيف تساعدني", "شنو تعرف تسوي"]) {
+            return Result(kind: .capabilities)
+        }
+        if value == "يا شيخ" || value == "شيخ" { return Result(kind: .call) }
+        if short, has(["اعتذر", "انا اسف", "سامحني"]) {
+            return Result(kind: .apology)
+        }
+        if short, has(["احسنت", "رائع", "عظيم", "ممتاز"]) {
+            return Result(kind: .praise)
+        }
+        if has(["شنو رايك", "ما رايك", "رايك في", "رايك عن", "شو رايك"]) {
+            return Result(kind: .opinion(
+                topicAfter(["في", "عن", "بخصوص", "رايك"], normalized: value,
+                           original: original)))
+        }
+        if has(["ناقشني", "خلينا نتكلم", "خلينا نتناقش", "خلينا نحكي",
+                "اريد اناقشك", "اناقشك", "اتكلم معك", "احكي معك",
+                "نتكلم شوي", "نتناقش"]) {
+            return Result(kind: .discuss(
+                topicAfter(["في", "عن", "بخصوص", "ناقشني"], normalized: value,
+                           original: original)))
+        }
+        if ws.count <= 9, has(["انا تعبان", "انا زعلان", "انا حزين",
+                               "انا فرحان", "انا مبسوط", "انا ملان",
+                               "انا ضايج", "انا مقهور", "انا خايف",
+                               "انا قلقان", "احس بملل", "ضايج اليوم"]) {
+            return Result(kind: .feelings(original))
+        }
+        if ws.count <= 2, ["اي", "ايه", "نعم", "تمام", "زين", "ماشي",
+                           "اوكي", "لا", "صح", "اكيد", "طيب"].contains(value) {
+            return Result(kind: .ack)
+        }
+        return nil
+    }
+
+    /// كلمات دينية توسع حارس الويب: وجودها يعني الكتب وحدها.
+    static let religiousTerms = ["صلاه", "صيام", "زكاه", "حج", "وضوء",
+        "توحيد", "عقيده", "شرك", "كفر", "ايمان", "سنه", "بدعه", "قران",
+        "ايه", "صحابه", "دعاء", "قبر", "ربا", "خمر", "توبه", "نفاق",
+        "الله", "النبي", "الرسول", "الاسلام", "مسلم", "دين", "شريعه",
+        "فقه", "مذهب", "سلفي", "اشعري", "صوفي", "شيعي", "خوارج",
+        "جهاد", "نكاح", "طلاق", "ميراث", "حدود", "قصاص", "اخره",
+        "جنه", "نار", "قيامه", "ملائكه", "جن", "شيطان", "قدر"]
+    static func isReligious(_ normalized: String) -> Bool {
+        if WebIntent.hasReligiousGuard(normalized) { return true }
+        // مطابقة كلمة كاملة أو بـ«ال» حتى لا تلتقط «دين» في «مدينة».
+        let ws = Set(words(normalized))
+        return religiousTerms.contains { ws.contains($0) || ws.contains("ال" + $0) || ws.contains("بال" + $0) }
+    }
+}

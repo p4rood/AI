@@ -455,6 +455,7 @@ struct ExternalWebView: View {
                 SheikhTextField(model: model, placeholder: "شخص، حاكم، قانون، حدث…",
                                 text: $query, vertical: true, onSearchBooks: searchBooks,
                                 onSubmit: searchWeb, sendDisabled: external.isSearching)
+                .listRowInsets(EdgeInsets())
                 Button("ابحث واقرأ بنفسك يا شيخ") { searchWeb() }
                 .disabled(query.trimmingCharacters(in: .whitespaces).isEmpty || external.isSearching)
                 SheikhActivityView(model: model)

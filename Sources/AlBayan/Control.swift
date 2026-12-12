@@ -113,6 +113,12 @@ final class AppModel: ObservableObject {
     @Published var pendingPassageHide: DisplayPassage?
     @Published var lastHidden: DisplayPassage?
     @Published private(set) var lastResults: [DisplayPassage] = []
+    /// سياق الحوار: آخر موضوع وطبيعته، وموضوع نقاش جارٍ، وسؤال
+    /// توضيح معلق ينتظر اختيار المستخدم (كتب/نقاش/ويب).
+    private(set) var lastTopic: String?
+    private(set) var lastTopicReligious = false
+    private(set) var discussionTopic: String?
+    private(set) var pendingClarification: String?
     @Published private(set) var visibleElementIDs: [String] = []
 
     // MARK: سجل الحالة المركزي
@@ -256,14 +262,47 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// يفهم أوامر معلنة، وما عداها يعامله سؤال بحث في المكتبة فقط.
+    /// قصد الحوار أولاً، ثم أوامر معلنة، ثم سؤال ديني من الكتب،
+    /// ثم واقعة من الويب، ثم موضوع عام أو سؤال توضيح عند الغموض.
+    /// كلام الحوار لا يُبحث عنه في الكتب ولا الويب أبداً.
     func handle(_ raw: String, speakAnswer: Bool = false) async {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
         activity = .thinking
         defer { activity = nil }
         messages.append(ChatMessage(isUser: true, text: text))
+        await route(text, speakAnswer: speakAnswer)
+    }
+
+    private func route(_ text: String, speakAnswer: Bool) async {
         let value = LibraryStore.normalized(text)
+
+        // اختيار معلق من سؤال توضيح سابق.
+        if let pending = pendingClarification {
+            let words = SheikhDialogue.words(value)
+            if words.count <= 4 {
+                if value.contains("كتب") || value.contains("حكم") || value.contains("دليل") {
+                    pendingClarification = nil
+                    await answer(pending, speakAnswer: speakAnswer); return
+                }
+                if value.contains("ناقش") || value.contains("نتناقش") || value.contains("نتكلم") {
+                    pendingClarification = nil
+                    await startDiscussion(topic: pending, speakAnswer: speakAnswer); return
+                }
+                if value.contains("ويب") || value.contains("معلوم") || value.contains("نت") {
+                    pendingClarification = nil
+                    await answerWeb(pending, original: pending,
+                                    speakAnswer: speakAnswer); return
+                }
+            }
+            pendingClarification = nil // كلام جديد يلغي الاختيار المعلق
+        }
+
+        if let dialogue = SheikhDialogue.classify(normalized: value, original: text) {
+            await handleDialogue(dialogue.kind, original: text,
+                                 speakAnswer: speakAnswer)
+            return
+        }
 
         if value.contains("تراجع") {
             activity = .executing("أنفذ: أتراجع عن الإخفاء…")
@@ -337,10 +376,208 @@ final class AppModel: ObservableObject {
         }
 
         var query = text
-        for prefix in ["ابحث عن ", "ابحث في كتبي عن ", "ابحث ", "اسأل "] {
-            if query.hasPrefix(prefix) { query = String(query.dropFirst(prefix.count)); break }
+        var explicitBooks = false
+        for prefix in ["ابحث في كتبي عن ", "ابحث في الكتب عن ", "ابحث عن ",
+                       "ابحث ", "اسأل "] {
+            if query.hasPrefix(prefix) {
+                explicitBooks = prefix.contains("كتب")
+                query = String(query.dropFirst(prefix.count)); break
+            }
         }
-        await answer(query, speakAnswer: speakAnswer)
+        // درس أو اختبار أو سؤال ديني: الكتب وحدها.
+        if explicitBooks || SheikhDialogue.isReligious(value)
+            || PrivateBrain.intent(value) != .question {
+            await answer(query, speakAnswer: speakAnswer)
+            return
+        }
+        // سؤال عام واقعي (ما/كيف/متى/أين/شنو/ليش): الويب بمصادر.
+        let questionWords = ["ما ", "ماذا", "كيف", "متى", "اين", "شنو",
+                             "ليش", "لماذا", "كم ", "هل "]
+        if questionWords.contains(where: { value.hasPrefix($0) || value.contains(" " + $0) }) {
+            await answerWeb(query, original: text, speakAnswer: speakAnswer)
+            return
+        }
+        // كلام قصير غامض: اسأل ولا ترمِ مقاطع عشوائية.
+        if SheikhDialogue.words(value).count <= 3 {
+            pendingClarification = text
+            await replyDialogue(
+                "يا شيخ، «\(text)» شنو تريد بيها بالضبط؟ حكمها ودليلها من كتبك، لو نتناقش بيها، لو معلومة عنها من الويب بمصادر؟ قل: من الكتب، أو ناقشني، أو من الويب.",
+                speakAnswer: speakAnswer)
+            return
+        }
+        // موضوع عام أو رأي: نقاش، لا بحث كتب عن كلماته.
+        pendingClarification = text
+        discussionTopic = text
+        lastTopic = text
+        lastTopicReligious = false
+        await replyDialogue(
+            "فهمت عليك يا شيخ، تحجي عن «\(text)». شنو موقفك منه وشنو أسبابك؟ وإذا تريد نوصل لنتيجة: قل «ناقشني» فنتناقش، أو «من الكتب» فأجيب الدليل من مكتبتك، أو «من الويب» فأبحث وأقرأ المصادر بنفسي.",
+            speakAnswer: speakAnswer)
+    }
+
+    private func replyDialogue(_ text: String, speakAnswer: Bool) async {
+        note(text)
+        if speakAnswer { await voice.speakAndWait(text) }
+    }
+
+    private func startDiscussion(topic: String?, speakAnswer: Bool) async {
+        guard let topic, !topic.isEmpty else {
+            await replyDialogue(
+                "تمام يا شيخ، نتناقش. اختر الموضوع: دين من كتبك، لو واقعة وشخص وقانون من الويب بمصادر، لو موضوع عام برأيك؟ قل الموضوع وأبدأ وياك، واسألني «هات الدليل» متى ما تريد النص.",
+                speakAnswer: speakAnswer)
+            return
+        }
+        discussionTopic = topic
+        lastTopic = topic
+        lastTopicReligious = SheikhDialogue.isReligious(
+            LibraryStore.normalized(topic))
+        let source = lastTopicReligious
+            ? "وإذا اختلفنا فالحكم للدليل من كتبك، قل «هات الدليل» فأجيبه بنصه ومرجعه"
+            : "وإذا احتجنا واقعة بحثت وقرأت المصادر بنفسي وعرضتها عليك"
+        await replyDialogue(
+            "تمام يا شيخ، نتناقش في «\(topic)». شنو رأيك أنت أولاً وشنو أسبابك؟ \(source).",
+            speakAnswer: speakAnswer)
+    }
+
+    private func handleDialogue(_ kind: SheikhDialogue.Kind, original: String,
+                                speakAnswer: Bool) async {
+        switch kind {
+        case .greeting:
+            await replyDialogue(
+                "وعليكم السلام ورحمة الله وبركاته يا شيخ. حياك الله، شلونك اليوم؟ شنو ببالك: سؤال من كتبك، لو نقاش، لو واقعة أبحث عنها وأقرأ مصادرها؟",
+                speakAnswer: speakAnswer)
+        case .greetingWithQuestion(let rest):
+            await replyDialogue(
+                "وعليكم السلام ورحمة الله وبركاته يا شيخ.",
+                speakAnswer: speakAnswer)
+            await route(rest, speakAnswer: speakAnswer)
+        case .howAreYou:
+            await replyDialogue(
+                "الحمد لله يا شيخ، أنا جاهز وكتبك عندي. أنت شلونك؟ شنو تريد اليوم: نتعلم من كتبك، لو نتناقش بموضوع، لو أبحث لك عن واقعة؟",
+                speakAnswer: speakAnswer)
+        case .thanks:
+            await replyDialogue(
+                "وفيك بارك الله يا شيخ، هذا واجبي. إذا عندك سؤال ثانٍ أو موضوع للنقاش أنا حاضر.",
+                speakAnswer: speakAnswer)
+        case .farewell:
+            await replyDialogue(
+                "في أمان الله يا شيخ. متى ما رجعت تلقاني وكتبك هنا.",
+                speakAnswer: speakAnswer)
+        case .identity:
+            await replyDialogue(
+                "أنا شيخ يا شيخ: عقل خاص مكتوب في كود هذا التطبيق، محلل عربي وبحث في كتبك وحالة تطبيق وقواعد حوار، لا نموذج لغوي خارجي ولا أوزان جاهزة. ديني وحلالي وحرامي من الكتب التي عندك فقط بنصها ومرجعها، والوقائع والأشخاص والقوانين أبحث عنها وأقرأ مصادرها في الويب المعزول. حواري الحر أضيق من نموذج لغوي، فلا أدّعي ما لا أملك.",
+                speakAnswer: speakAnswer)
+        case .capabilities:
+            await replyDialogue(
+                "أقدر يا شيخ: أرد التحية وأتحاور وأتذكر آخر موضوع ومتابعاته، أبحث في كتبك وأعرض النص بمرجعه وأقول «لم أجده في مكتبتك» إن غاب، أعلّمك درساً وأختبرك من النص، أبحث في الويب وأقرأ أهم المصادر للوقائع والأشخاص والقوانين بلا ويكيبيديا، وأنفذ أوامر داخل التطبيق: افتح المكتبة، افتح البخاري، ارجع، أوقف الصوت. جرّب: «ناقشني في التوحيد» أو «ما حكم من لم يحكم بما أنزل الله» أو «من هو فلان».",
+                speakAnswer: speakAnswer)
+        case .call:
+            await replyDialogue("نعم يا شيخ، أنا أسمعك. تفضل، شنو عندك؟",
+                                speakAnswer: speakAnswer)
+        case .apology:
+            await replyDialogue("لا بأس يا شيخ، ما صار شيء. كمل، أنا وياك.",
+                                speakAnswer: speakAnswer)
+        case .praise:
+            await replyDialogue(
+                "جزاك الله خيراً يا شيخ. الفضل لله ثم لنصوص كتبك؛ أنا أبحث وأعرض ولا أخترع.",
+                speakAnswer: speakAnswer)
+        case .discuss(let topic):
+            await startDiscussion(topic: topic, speakAnswer: speakAnswer)
+        case .opinion(let topic):
+            guard let topic, !topic.isEmpty else {
+                await replyDialogue(
+                    "رأيي في شنو يا شيخ؟ حدد الموضوع، وإن كان دينياً فالحكم من كتبك لا من رأيي.",
+                    speakAnswer: speakAnswer)
+                return
+            }
+            if SheikhDialogue.isReligious(LibraryStore.normalized(topic)) {
+                note("رأيي ما ينفعك يا شيخ، الحكم من كتبك وحدها:")
+                await answer(topic, speakAnswer: speakAnswer)
+            } else {
+                discussionTopic = topic
+                lastTopic = topic
+                lastTopicReligious = false
+                await replyDialogue(
+                    "بصراحة يا شيخ: ما عندي رأي حر كنموذج لغوي، وما أخترع موقفاً. لكن نتناقش في «\(topic)»: شنو رأيك أنت وشنو أسبابك؟ وإذا تريد وقائع بحثت وقرأت المصادر وعرضتها، فقل «من الويب».",
+                    speakAnswer: speakAnswer)
+            }
+        case .feelings(let said):
+            await replyDialogue(
+                "سمعتك يا شيخ: «\(said)». احجي لي أكثر: شنو صار وشنو اللي ببالك؟ أنا أسمعك ونتناقش، وإذا تريد كلام كتبك في حالك قل «هات الدليل» فأبحث فيها، وإذا تريد واقعة من الويب قلها.",
+                speakAnswer: speakAnswer)
+        case .confession(let query):
+            note("يا شيخ، ما أجاملك في دينك ولا أميّع الحكم. هذا كلام كتبك بنصه، اقرأه وارجع:")
+            await answer(query, speakAnswer: speakAnswer)
+        case .ack:
+            if let topic = discussionTopic {
+                await replyDialogue(
+                    "تمام يا شيخ. نكمل في «\(topic)»: شنو النقطة اللي بعدها عندك، لو تريد الدليل؟",
+                    speakAnswer: speakAnswer)
+            } else {
+                await replyDialogue(
+                    "تمام يا شيخ. شنو تريد بعد: سؤال من كتبك، لو نقاش، لو بحث في الويب؟",
+                    speakAnswer: speakAnswer)
+            }
+        case .followUpEvidence:
+            if let topic = lastTopic, lastTopicReligious || !lastResults.isEmpty {
+                note("هذا الدليل من كتبك في «\(topic)» بنصه ومرجعه:")
+                await answer(topic, speakAnswer: speakAnswer)
+            } else if let topic = lastTopic {
+                note("موضوعنا «\(topic)» مو دينياً من كتبك؛ أبحث عنه في الويب وأقرأ مصادره:")
+                await answerWeb(topic, original: topic, speakAnswer: speakAnswer)
+            } else {
+                await replyDialogue(
+                    "دليل على شنو يا شيخ؟ ما عندنا موضوع بعد. قل الموضوع وأجيب دليله من كتبك إن كان دينياً.",
+                    speakAnswer: speakAnswer)
+            }
+        case .followUpMore:
+            if lastResults.count > 1 {
+                let next = lastResults[1]
+                messages.append(ChatMessage(
+                    isUser: false,
+                    text: "زدتك من كتبك يا شيخ، مقطع آخر في الموضوع نفسه بنصه ومرجعه. وقل «درس» أعلّمك منه أو «اختبرني» أختبرك.",
+                    passages: [next]))
+                if speakAnswer {
+                    await voice.speakAndWait(
+                        "\(next.bookTitle). \(next.locator). \(String(next.text.prefix(800)))")
+                }
+            } else if let topic = discussionTopic ?? lastTopic {
+                await replyDialogue(
+                    "نكمل في «\(topic)» يا شيخ: شنو الجزء اللي تريد نفصّله؟ وقل «هات الدليل» إن تريد نص كتبك، أو «من الويب» إن تريد وقائع بمصادر.",
+                    speakAnswer: speakAnswer)
+            } else {
+                await replyDialogue(
+                    "أشرح شنو أكثر يا شيخ؟ ما بدينا موضوع بعد. قل الموضوع وأفصّل لك من كتبك أو الويب بحسبه.",
+                    speakAnswer: speakAnswer)
+            }
+        case .followUpWhy:
+            if let topic = lastTopic, lastTopicReligious {
+                note("ليش؟ الجواب من نص كتبك نفسه لا من عندي يا شيخ:")
+                await answer(topic, speakAnswer: speakAnswer)
+            } else if let topic = discussionTopic ?? lastTopic {
+                await replyDialogue(
+                    "سؤالك بمحله يا شيخ. في «\(topic)» شنو الجزء اللي ما اقتنعت بيه أو تريد سببه؟ حدده وأبحث لك عن واقعة بمصادر أو نناقش أسبابه.",
+                    speakAnswer: speakAnswer)
+            } else {
+                await replyDialogue(
+                    "ليش شنو يا شيخ؟ حدد الكلام اللي تسأل عن سببه وأجاوبك من مصدره.",
+                    speakAnswer: speakAnswer)
+            }
+        case .followUpMeaning:
+            let last = messages.last(where: { !$0.isUser })?.text ?? ""
+            await replyDialogue(
+                "قصدي يا شيخ ما قلته لك: «\(String(last.prefix(220)))». شنو الجزء الغامض عليك بالضبط؟ حدده وأعيده ببساطة أو أجيب دليله من كتبك.",
+                speakAnswer: speakAnswer)
+        case .followUpAbout(let topic):
+            if SheikhDialogue.isReligious(LibraryStore.normalized(topic)) {
+                await answer(topic, speakAnswer: speakAnswer)
+            } else if discussionTopic != nil
+                        && topic.split(separator: " ").count <= 3 {
+                await startDiscussion(topic: topic, speakAnswer: speakAnswer)
+            } else {
+                await answerWeb(topic, original: topic, speakAnswer: speakAnswer)
+            }
+        }
     }
 
     private func note(_ text: String) {
@@ -359,6 +596,9 @@ final class AppModel: ObservableObject {
     /// ويب معزول للوقائع: مصادره ظاهرة ولا تصير دليلاً دينياً أبداً.
     /// إن حمل السؤال حكماً دينياً بُحث في الكتب أيضاً وبقي الحكم منها.
     private func answerWeb(_ query: String, original: String, speakAnswer: Bool) async {
+        lastTopic = query
+        lastTopicReligious = WebIntent.hasReligiousGuard(
+            LibraryStore.normalized(original))
         isAnswering = true
         defer { isAnswering = false; activity = nil }
         let outcome = await searchExternal(query)
@@ -403,6 +643,8 @@ final class AppModel: ObservableObject {
     }
 
     private func answer(_ query: String, speakAnswer: Bool) async {
+        lastTopic = query
+        lastTopicReligious = true
         isAnswering = true
         defer { isAnswering = false; activity = nil }
         activity = .thinking
