@@ -84,6 +84,9 @@ final class LineReader {
     private let handle: FileHandle
     private var buffer = Data()
     private var finished = false
+    /// إزاحة البايت التي بدأ عندها آخر سطر أُرجع، لبناء فهرس المقاطع.
+    private(set) var lineStartOffset: Int64 = 0
+    private var offset: Int64 = 0
 
     init?(_ url: URL) {
         guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
@@ -94,12 +97,16 @@ final class LineReader {
         while true {
             if let newline = buffer.firstIndex(of: 0x0A) {
                 let line = buffer[..<newline]
+                lineStartOffset = offset
+                offset += Int64(newline - buffer.startIndex + 1)
                 buffer.removeSubrange(...newline)
                 return String(decoding: line, as: UTF8.self)
                     .trimmingCharacters(in: CharacterSet(charactersIn: "\r"))
             }
             if finished {
                 guard !buffer.isEmpty else { return nil }
+                lineStartOffset = offset
+                offset += Int64(buffer.count)
                 defer { buffer.removeAll() }
                 return String(decoding: buffer, as: UTF8.self)
             }
@@ -137,6 +144,10 @@ final class LibraryStore: ObservableObject {
     nonisolated static func chunksURL(_ bookID: String) -> URL {
         booksDirectory.appendingPathComponent(bookID, isDirectory: true)
             .appendingPathComponent("chunks.jsonl")
+    }
+    nonisolated static func indexURL(_ bookID: String) -> URL {
+        booksDirectory.appendingPathComponent(bookID, isDirectory: true)
+            .appendingPathComponent("index.tsv")
     }
 
     init() {
@@ -214,7 +225,15 @@ final class LibraryStore: ObservableObject {
             try FileManager.default.moveItem(at: temporary, to: destination)
             installed[book.id] = InstalledInfo(chunkCount: totalChunks, bytes: totalBytes, installedAt: Date())
             saveManifest()
-            status[book.id] = "مثبت محلياً: \(totalChunks) مقطعاً. نص رقمي مؤقت غير مدقق."
+            status[book.id] = "يبني فهرس البحث السريع…"
+            // فشل الفهرس لا يلغي التثبيت: البحث يبنيه عند أول استعمال
+            // أو يرجع للمسح الكامل، فلا يضيع كتاب نُزّل فعلاً.
+            let indexed = await Task.detached(priority: .utility) {
+                Self.buildIndex(bookID: book.id)
+            }.value
+            status[book.id] = indexed
+                ? "مثبت محلياً مع فهرس بحث سريع: \(totalChunks) مقطعاً. نص رقمي مؤقت غير مدقق."
+                : "مثبت محلياً: \(totalChunks) مقطعاً. نص رقمي مؤقت غير مدقق. سيُبنى فهرس البحث عند أول بحث."
         } catch {
             try? FileManager.default.removeItem(at: temporary)
             status[book.id] = "تعذّر التنزيل أو الفهرسة: \(error.localizedDescription)"
@@ -361,10 +380,202 @@ final class LibraryStore: ObservableObject {
         return scored.sorted { $0.0 > $1.0 }.prefix(10).map { $0.1 }
     }
 
-    /// TF-IDF داخل الكتاب: مسح متدفق واحد، مرشحون وتكرار وثائق، ثم ترتيب.
+    // MARK: فهرس مقلوب دائم
+
+    /// يبني `index.tsv` بجانب مقاطع الكتاب: سطر ترويسة فيه عدد المقاطع
+    /// وحجم ملفها (لاكتشاف أي تغيير)، وسطر إزاحات بايت لكل مقطع، ثم
+    /// سطر لكل كلمة مطبعة: الكلمة ثم `رقم المقطع:تكرارها فيه` مفصولة
+    /// بفواصل. البحث بعدها يقرأ قوائم الكلمات المطلوبة فقط ويقفز
+    /// بالإزاحة إلى المقاطع المرشحة، بدل فك JSON الكتاب كله في كل
+    /// سؤال. ذاكرة البناء: قوائم أزواج أعداد صحيحة لكتاب واحد في كل
+    /// مرة وتُحرَّر بعد الكتابة؛ لا كتاب كامل ولا نصوص في الذاكرة.
+    /// يعيد false عند أي فشل، فيرجع البحث للمسح الكامل كما كان.
+    nonisolated static func buildIndex(bookID: String) -> Bool {
+        let chunks = chunksURL(bookID)
+        guard let reader = LineReader(chunks) else { return false }
+        defer { reader.close() }
+        let decoder = JSONDecoder()
+        var postings: [String: [(Int, Int)]] = [:]
+        var offsets: [Int64] = []
+        var ordinal = 0
+        while let line = reader.nextLine() {
+            offsets.append(reader.lineStartOffset)
+            if let chunk = try? decoder.decode(StoredChunk.self, from: Data(line.utf8)) {
+                var counts: [String: Int] = [:]
+                for word in chunk.search.components(
+                    separatedBy: CharacterSet.alphanumerics.inverted)
+                where word.count >= 2 && word.count <= 30 {
+                    counts[word, default: 0] += 1
+                }
+                for (word, count) in counts {
+                    postings[word, default: []].append((ordinal, count))
+                }
+            }
+            ordinal += 1
+        }
+        guard ordinal > 0,
+              let attributes = try? FileManager.default.attributesOfItem(atPath: chunks.path),
+              let size = attributes[.size] as? NSNumber else { return false }
+        let destination = indexURL(bookID)
+        let temporary = destination.appendingPathExtension("tmp")
+        try? FileManager.default.removeItem(at: temporary)
+        guard FileManager.default.createFile(atPath: temporary.path, contents: nil),
+              let output = try? FileHandle(forWritingTo: temporary) else { return false }
+        var ok = true
+        func write(_ text: String) {
+            guard ok else { return }
+            do { try output.write(contentsOf: Data(text.utf8)) } catch { ok = false }
+        }
+        write("#v1\t\(ordinal)\t\(size.int64Value)\n")
+        write(offsets.map { String($0) }.joined(separator: ",") + "\n")
+        var batch = ""
+        for word in postings.keys.sorted() {
+            let list = (postings[word] ?? []).map { "\($0.0):\($0.1)" }
+                .joined(separator: ",")
+            batch += word + "\t" + list + "\n"
+            if batch.utf8.count > 64 * 1024 { write(batch); batch = "" }
+        }
+        write(batch)
+        try? output.close()
+        guard ok else { try? FileManager.default.removeItem(at: temporary); return false }
+        try? FileManager.default.removeItem(at: destination)
+        do {
+            try FileManager.default.moveItem(at: temporary, to: destination)
+            return true
+        } catch {
+            try? FileManager.default.removeItem(at: temporary)
+            return false
+        }
+    }
+
+    /// بحث بالفهرس المقلوب بنفس ترتيب TF-IDF وشرط المجموعات في المسح
+    /// الكامل. يعيد nil إن غاب الفهرس أو فسد أو تغيّر ملف المقاطع
+    /// بعده، فيبنيه المستدعي أو يرجع للمسح. مطابقة الصيغة داخل الكلمة
+    /// كما في المسح (`contains`)، فلا تضيع صيغ الجذع والمرادفات.
+    /// فرق معلن وحيد: تكرار الوثائق وعددها يشملان مقاطع أخفاها
+    /// المستخدم (تُستبعد من النتائج كما كانت)، أثره في الترتيب هامشي.
+    nonisolated private static func searchIndexed(
+        bookID: String, title: String, groups: [[String]], hidden: Set<String>
+    ) -> [(Double, DisplayPassage)]? {
+        guard let reader = LineReader(indexURL(bookID)) else { return nil }
+        defer { reader.close() }
+        guard let header = reader.nextLine() else { return nil }
+        let head = header.split(separator: "\t")
+        guard head.count == 3, head[0] == "#v1",
+              let chunkCount = Int(head[1]), let chunksBytes = Int64(head[2]),
+              let attributes = try? FileManager.default.attributesOfItem(
+                  atPath: chunksURL(bookID).path),
+              let size = attributes[.size] as? NSNumber,
+              size.int64Value == chunksBytes,
+              let offsetsLine = reader.nextLine() else { return nil }
+        let offsets = offsetsLine.split(separator: ",").compactMap { Int64($0) }
+        guard offsets.count == chunkCount else { return nil }
+
+        // صيغة ← مجموعاتها (قد تتكرر الصيغة بين مجموعتين بمرادفاتها).
+        var formGroups: [String: [Int]] = [:]
+        for (index, group) in groups.enumerated() {
+            for form in group { formGroups[form, default: []].append(index) }
+        }
+        let forms = Array(formGroups.keys)
+        // رقم المقطع ← صيغة ← مجموع مرات ظهورها فيه (بسقف المسح 20).
+        var totals: [Int: [String: Int]] = [:]
+        while let line = reader.nextLine() {
+            guard let tab = line.firstIndex(of: "\t") else { continue }
+            let word = String(line[..<tab])
+            let matching = forms.filter { word.contains($0) }
+            guard !matching.isEmpty else { continue }
+            for pair in line[line.index(after: tab)...].split(separator: ",") {
+                let parts = pair.split(separator: ":")
+                guard parts.count == 2, let ord = Int(parts[0]),
+                      let count = Int(parts[1]), ord >= 0, ord < chunkCount
+                else { continue }
+                for form in matching {
+                    let add = count * PrivateBrain.occurrences(of: form, in: word)
+                    totals[ord, default: [:]][form] =
+                        min(20, (totals[ord]?[form] ?? 0) + add)
+                }
+            }
+        }
+        let required = max(1, (groups.count + 1) / 2)
+        var documentFrequency = [Int](repeating: 0, count: groups.count)
+        var candidates: [(Double, Int)] = []
+        // تكرار الوثائق أولاً لكل مجموعة، ثم الدرجات.
+        var frequenciesByOrd: [Int: [Int]] = [:]
+        for (ord, byForm) in totals {
+            var frequencies = [Int](repeating: 0, count: groups.count)
+            for (form, total) in byForm {
+                for index in formGroups[form] ?? [] {
+                    frequencies[index] = max(frequencies[index], total)
+                }
+            }
+            for index in groups.indices where frequencies[index] > 0 {
+                documentFrequency[index] += 1
+            }
+            frequenciesByOrd[ord] = frequencies
+        }
+        for (ord, frequencies) in frequenciesByOrd
+        where frequencies.filter({ $0 > 0 }).count >= required {
+            var value = 0.0
+            for index in groups.indices where frequencies[index] > 0 {
+                let idf = log(Double(chunkCount + 1) / Double(documentFrequency[index] + 1)) + 1
+                value += (1 + log(Double(frequencies[index]))) * idf
+            }
+            if frequencies.allSatisfy({ $0 > 0 }) { value += 3 }
+            candidates.append((value, ord))
+        }
+        candidates.sort { $0.0 > $1.0 }
+        // جلب المرشحين بالإزاحة بترتيب الدرجة حتى 10 غير مخفية؛
+        // أي فشل فك يعني فهرساً لا يطابق المقاطع، فنرجع للمسح.
+        guard let handle = try? FileHandle(forReadingFrom: chunksURL(bookID))
+        else { return nil }
+        defer { try? handle.close() }
+        let decoder = JSONDecoder()
+        var result: [(Double, DisplayPassage)] = []
+        for (value, ord) in candidates.prefix(80) where result.count < 10 {
+            guard let chunk = readChunk(handle: handle, offset: offsets[ord],
+                                        decoder: decoder) else { return nil }
+            guard !hidden.contains(chunk.id) else { continue }
+            result.append((value, DisplayPassage(
+                id: chunk.id, bookID: bookID, bookTitle: title, locator: chunk.locator,
+                heading: chunk.heading, text: chunk.text, category: .trusted,
+                provisional: true)))
+        }
+        return result
+    }
+
+    /// يقرأ سطر مقطع واحد من إزاحته ويفكه؛ nil عند أي فساد.
+    nonisolated private static func readChunk(
+        handle: FileHandle, offset: Int64, decoder: JSONDecoder
+    ) -> StoredChunk? {
+        do { try handle.seek(toOffset: UInt64(offset)) } catch { return nil }
+        var data = Data()
+        while data.count < 1024 * 1024 {
+            let piece = (try? handle.read(upToCount: 16 * 1024)) ?? nil
+            guard let piece, !piece.isEmpty else { break }
+            if let newline = piece.firstIndex(of: 0x0A) {
+                data.append(piece[..<newline])
+                return try? decoder.decode(StoredChunk.self, from: data)
+            }
+            data.append(piece)
+        }
+        guard !data.isEmpty else { return nil }
+        return try? decoder.decode(StoredChunk.self, from: data)
+    }
+
+    /// TF-IDF داخل الكتاب: الفهرس المقلوب أولاً، فإن غاب بُني مرة
+    /// (كتب ثبتت قبل هذه النسخة)، فإن تعذر فمسح متدفق كامل كما كان.
     nonisolated private static func searchChunks(
         bookID: String, title: String, groups: [[String]], hidden: Set<String>
     ) -> [(Double, DisplayPassage)] {
+        if let indexed = searchIndexed(bookID: bookID, title: title,
+                                       groups: groups, hidden: hidden) {
+            return indexed
+        }
+        if buildIndex(bookID: bookID),
+           let indexed = searchIndexed(bookID: bookID, title: title,
+                                       groups: groups, hidden: hidden) {
+            return indexed
+        }
         guard let reader = LineReader(chunksURL(bookID)) else { return [] }
         defer { reader.close() }
         let decoder = JSONDecoder()
