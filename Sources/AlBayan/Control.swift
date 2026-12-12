@@ -335,6 +335,47 @@ final class AppModel: ObservableObject {
             return
         }
 
+        // ذاكرة بأمره: نسيان صريح، أو حقيقة «تذكر أن…»، أو
+        // استرجاع ما حفظه — من السجل وحده، لا كتب ولا ويب.
+        if let forget = SheikhMind.forgetIntent(normalized: value) {
+            if forget == "preferences" {
+                memory.preferences = []
+                memory.facts = nil
+                saveMemory()
+                await replyDialogue(
+                    "نسيت تفضيلاتك وحقائقك المحفوظة بأمرك يا شيخ. موضوعنا وكتبك كما هي.",
+                    speakAnswer: speakAnswer)
+            } else {
+                memory = SheikhMemory()
+                discussionTopic = nil
+                lastTopic = nil
+                pendingClarification = nil
+                pendingQuiz = nil
+                saveMemory()
+                await replyDialogue(
+                    "مسحت ذاكرة محادثتنا بأمرك يا شيخ: الموضوع والتفضيلات والتصحيحات والمستوى. كتبك لم تُمس.",
+                    speakAnswer: speakAnswer)
+            }
+            return
+        }
+        if let fact = SheikhMind.rememberFact(normalized: value,
+                                              original: text) {
+            var facts = memory.facts ?? []
+            if !facts.contains(fact) { facts.append(fact) }
+            if facts.count > 20 { facts.removeFirst(facts.count - 20) }
+            memory.facts = facts
+            saveMemory()
+            await replyDialogue(
+                "حفظتها يا شيخ كما قلتها: «\(fact)». اسألني «شنو تتذكر عني» أعيدها، و«انس تفضيلاتي» أمحوها بأمرك.",
+                speakAnswer: speakAnswer)
+            return
+        }
+        if let recall = SheikhMind.recallReply(normalized: value,
+                                               memory: memory) {
+            await replyDialogue(recall, speakAnswer: speakAnswer)
+            return
+        }
+
         // جواب اختبار تكيفي معلق: يصحح بمطابقة كلمات النص وحده.
         if let quiz = pendingQuiz,
            !value.contains("افتح"), !value.contains("ارجع"),
@@ -913,10 +954,12 @@ final class AppModel: ObservableObject {
             if speakAnswer { await voice.speakAndWait(text) }
             return
         }
+        let normalizedQuery = LibraryStore.normalized(query)
         let summary = SheikhMind.evidenceSummary(
             ranked, omitted: rankedResult.omitted,
-            conditional: SheikhMind.isConditional(
-                LibraryStore.normalized(query)))
+            conditional: SheikhMind.isConditional(normalizedQuery),
+            negated: SheikhMind.hasNegation(normalizedQuery),
+            exception: SheikhMind.hasException(normalizedQuery))
         messages.append(ChatMessage(isUser: false, text: summary,
                                     passages: passages,
                                     hostilePassages: hostile))

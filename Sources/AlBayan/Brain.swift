@@ -420,6 +420,9 @@ struct SheikhMemory: Codable {
     var lastSources: [String] = []
     var corrections: [String] = []
     var preferences: [String] = []
+    /// حقائق صريحة قال «تذكر أن…»؛ اختيارية حتى لا تنكسر ذاكرة
+    /// محفوظة من نسخة أقدم عند فك ترميزها.
+    var facts: [String]? = nil
     var quizLevel = 1
     var quizScore = 0
     var quizAsked = 0
@@ -678,6 +681,96 @@ enum SheikhMind {
             ["لا", "ما", "مو", "ليس", "لم", "لن", "ميصير", "ماكو"]).isEmpty
     }
 
+    /// استثناء أو تضييق: «بس إذا…»، «لكن»، «إلا»، «غير أن».
+    static func hasException(_ normalized: String) -> Bool {
+        let words = Set(SheikhDialogue.words(normalized))
+        return !words.intersection(["بس", "لكن", "الا", "عدا"]).isEmpty
+            || normalized.contains("غير ان")
+            || normalized.contains("الا اذا")
+    }
+
+    // MARK: ذاكرة تُستعمل: تذكّر صريح واسترجاع ونسيان بأمره
+
+    /// «تذكر أني…» / «احفظ أن…» / «سجل أن…»: حقيقة صريحة تُحفظ
+    /// كما قالها، لا استنتاج مني عن حياته.
+    static func rememberFact(normalized: String,
+                             original: String) -> String? {
+        let markers = ["تذكر ان", "تذكر اني", "احفظ ان", "سجل ان",
+                       "خلي ببالك ان", "تذكر هذا"]
+        guard markers.contains(where: { normalized.contains($0) })
+        else { return nil }
+        let words = original.components(
+            separatedBy: CharacterSet.whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+        var fact: [String] = []
+        for (index, word) in words.enumerated() {
+            let plain = LibraryStore.normalized(word)
+            if ["ان", "اني", "هذا"].contains(plain),
+               index > 0,
+               ["تذكر", "احفظ", "سجل", "ببالك"].contains(
+                   LibraryStore.normalized(words[index - 1])) {
+                fact = Array(words.dropFirst(index + 1))
+            }
+        }
+        let joined = fact.joined(separator: " ")
+            .trimmingCharacters(in: .whitespaces)
+        return joined.split(separator: " ").count >= 2 ? joined : nil
+    }
+
+    /// نسيان صريح بأمره وحده: تفضيلاته أو ذاكرة المحادثة كلها.
+    static func forgetIntent(normalized: String) -> String? {
+        if normalized.contains("انس تفضيلاتي")
+            || normalized.contains("امسح تفضيلاتي") {
+            return "preferences"
+        }
+        if normalized.contains("امسح ذاكرتك")
+            || normalized.contains("انس كل شي")
+            || normalized.contains("انس محادثتنا") {
+            return "all"
+        }
+        return nil
+    }
+
+    /// استرجاع الذاكرة عند سؤاله عنها: موضوعنا، ما قاله،
+    /// تفضيلاته وحقائقه ومصادره وتلخيص محادثتنا — من السجل
+    /// المحفوظ وحده، بلا بحث كتب أو ويب وبلا اختراع.
+    static func recallReply(normalized: String,
+                            memory: SheikhMemory) -> String? {
+        let asks = ["شنو موضوعنا", "ما موضوعنا", "عن شنو كنا نتكلم",
+                    "شنو قلت لك", "ماذا قلت لك", "شنو تفضيلاتي",
+                    "ما تفضيلاتي", "شنو تتذكر عني", "ماذا تتذكر",
+                    "لخص محادثتنا", "لخص كلامنا", "لخص حوارنا",
+                    "شنو اخر سؤال", "ما اخر سؤال", "شنو مصادرك",
+                    "من وين جبت", "شنو سجلت عني"]
+        guard asks.contains(where: { normalized.contains($0) })
+        else { return nil }
+        // آخر كلامه قبل سؤال الاسترجاع نفسه (سُجل قبل التوجيه).
+        let userTurns = memory.turns.filter { $0.hasPrefix("المستخدم: ") }
+        let previous = userTurns.dropLast().last.map {
+            String($0.dropFirst("المستخدم: ".count))
+        }
+        var lines = ["من ذاكرتي على جهازك يا شيخ، لا من كتب ولا ويب:"]
+        lines.append("• موضوعنا الأخير: \(memory.topic ?? "لا موضوع مسجل بعد").")
+        if let previous {
+            lines.append("• آخر ما قلته قبل هذا: «\(previous)».")
+        }
+        if !memory.entities.isEmpty {
+            lines.append("• كلمات مفتاحية من كلامك: \(memory.entities.suffix(8).joined(separator: "، ")).")
+        }
+        lines.append("• تفضيلاتك المحفوظة: \(memory.preferences.isEmpty ? "لا شيء" : memory.preferences.joined(separator: "؛ ")).")
+        if let facts = memory.facts, !facts.isEmpty {
+            lines.append("• حقائق طلبت أن أتذكرها: \(facts.joined(separator: "؛ ")).")
+        }
+        if !memory.corrections.isEmpty {
+            lines.append("• آخر تصحيح منك: \(memory.corrections.last ?? "").")
+        }
+        if !memory.lastSources.isEmpty {
+            lines.append("• آخر مصادر عرضتها: \(memory.lastSources.prefix(4).joined(separator: "؛ ")).")
+        }
+        lines.append("• مستوى اختبارك \(memory.quizLevel)، أجبت \(memory.quizScore) من \(memory.quizAsked). قل «تذكر أن…» لأحفظ حقيقة، أو «امسح ذاكرتك» لأنسى بأمرك.")
+        return lines.joined(separator: "\n")
+    }
+
     // MARK: ضمائر ومتابعات وغموض
 
     static let pronouns: Set<String> = [
@@ -812,13 +905,21 @@ enum SheikhMind {
     /// والملخص يصف التغطية والمرجع والثقة فقط، لا حكماً مخترعاً.
     static func evidenceSummary(_ ranked: [RankedEvidence],
                                 omitted: Int,
-                                conditional: Bool) -> String {
+                                conditional: Bool,
+                                negated: Bool = false,
+                                exception: Bool = false) -> String {
         guard let top = ranked.first else {
             return "يا شيخ، لم أجده في مكتبتك. لن أخترع جواباً من خارجها."
         }
         var lines: [String] = []
         if conditional {
             lines.append("سؤالك شرطي يا شيخ، فانتبه لشرطك وطبّقه على لفظ النص كما هو؛ أنا لا أزيد حكماً على النص.")
+        }
+        if negated {
+            lines.append("في سؤالك نفي يا شيخ، فلا تقرأ النص بمعكوسه: ما يثبته لفظه وحده، وإن أردت عكسه اسأل عنه صراحة فأبحث عن لفظه.")
+        }
+        if exception {
+            lines.append("واستثنيت أو ضيّقت بـ«بس/لكن/إلا»، فانتبه: النص العام لا يلغي استثناءك ولا يثبته؛ الحكم في حالك المستثناة يحتاج نصاً يذكرها بلفظها، فإن لم تجده في المرفق قل لي فأبحث بكلمات الاستثناء نفسها.")
         }
         lines.append("يا شيخ، رتبت أدلة كتبك وأزلت المكرر، وثقة أقوى مقطع \(top.confidence) (غطى \(top.matched.count) من كلمات سؤالك: \(top.matched.joined(separator: "، "))). ما يثبته كل مقطع هو نصه الحرفي المرفق بمرجعه، بلا شرح ديني من عندي وبلا فتوى:")
         var counts: [String: Int] = [:]
