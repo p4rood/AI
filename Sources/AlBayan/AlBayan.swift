@@ -10,13 +10,22 @@ struct Passage: Codable, Identifiable {
     let text: String
 }
 
+enum BookCategory: String, Codable {
+    case trusted
+    case hostile
+}
+
 struct Book: Codable, Identifiable {
     var id = UUID()
     let title: String
     let passages: [Passage]
+    // Optional so libraries saved by 0.1.1 still decode.
+    var category: BookCategory? = .trusted
+    var effectiveCategory: BookCategory { category ?? .trusted }
 }
 
 struct SearchResult: Identifiable {
+    let category: BookCategory
     let bookTitle: String
     let passage: Passage
     let score: Int
@@ -41,7 +50,7 @@ final class LibraryStore: ObservableObject {
         }
     }
 
-    func importPDF(_ url: URL) {
+    func importPDF(_ url: URL, category: BookCategory) {
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
 
@@ -66,8 +75,8 @@ final class LibraryStore: ObservableObject {
         }
 
         let title = url.deletingPathExtension().lastPathComponent
-        books.removeAll { $0.title == title }
-        books.append(Book(title: title, passages: passages))
+        books.removeAll { $0.title == title && $0.effectiveCategory == category }
+        books.append(Book(title: title, passages: passages, category: category))
         books.sort { $0.title < $1.title }
         save()
         message = "أُضيف «\(title)» وفُهرس محلياً."
@@ -78,19 +87,19 @@ final class LibraryStore: ObservableObject {
         save()
     }
 
-    func search(_ query: String) -> [SearchResult] {
+    func search(_ query: String, category: BookCategory) -> [SearchResult] {
         let tokens = Self.tokens(query)
         guard !tokens.isEmpty else { return [] }
 
         var results: [SearchResult] = []
-        for book in books {
+        for book in books where book.effectiveCategory == category {
             for passage in book.passages {
                 let haystack = Self.normalized(passage.text)
                 let matched = tokens.filter { haystack.contains($0) }
                 // Require a meaningful overlap; never fabricate a result.
                 let required = min(tokens.count, max(1, (tokens.count + 1) / 2))
                 guard matched.count >= required else { continue }
-                results.append(SearchResult(bookTitle: book.title, passage: passage, score: matched.count))
+                results.append(SearchResult(category: category, bookTitle: book.title, passage: passage, score: matched.count))
             }
         }
         return Array(results.sorted { $0.score > $1.score }.prefix(12))
@@ -152,9 +161,11 @@ final class LibraryStore: ObservableObject {
 public struct AlBayanView: View {
     @StateObject private var store = LibraryStore()
     @State private var query = ""
-    @State private var results: [SearchResult] = []
+    @State private var trustedResults: [SearchResult] = []
+    @State private var hostileResults: [SearchResult] = []
     @State private var searched = false
     @State private var importing = false
+    @State private var importCategory = BookCategory.trusted
 
     public init() {}
 
@@ -164,56 +175,35 @@ public struct AlBayanView: View {
                 Section("اسأل مكتبتك") {
                     TextField("اكتب كلمات من السؤال أو النص", text: $query, axis: .vertical)
                         .lineLimit(1...4)
+                    Text("شيخك لا يبحث في الويب ولا يوتيوب؛ ينظر في مكتبته فقط.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                     Button("ابحث في كتبي فقط") {
-                        results = store.search(query)
+                        trustedResults = store.search(query, category: .trusted)
+                        hostileResults = store.search(query, category: .hostile)
                         searched = true
                     }
                     .disabled(query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
-                    if searched && results.isEmpty {
+                    if searched && trustedResults.isEmpty {
                         Text("لم أجده في مكتبتك.")
                             .font(.headline)
                     }
                 }
 
-                if !results.isEmpty {
-                    Section("النصوص التي وجدتها") {
-                        ForEach(results) { result in
-                            VStack(alignment: .leading, spacing: 8) {
-                                Text("\(result.bookTitle) — صفحة PDF \(result.passage.page)")
-                                    .font(.caption.bold())
-                                    .foregroundStyle(.secondary)
-                                Text(result.passage.text)
-                                    .textSelection(.enabled)
-                                HStack {
-                                    Button("استمع") { store.speak(result.passage.text) }
-                                    Button("أوقف الصوت") { store.stopSpeaking() }
-                                }
-                                .buttonStyle(.bordered)
-                            }
-                            .padding(.vertical, 6)
-                        }
-                    }
+                if !trustedResults.isEmpty {
+                    resultsSection("الدليل من المكتبة المعتمدة", results: trustedResults, warning: nil)
+                }
+                if !hostileResults.isEmpty {
+                    resultsSection(
+                        "تحذير: نصوص من خانة الكتب المعادية",
+                        results: hostileResults,
+                        warning: "هذه النصوص لا تُعتمد دليلاً. تُعرض كما هي للفحص والرد عليها من المكتبة المعتمدة فقط."
+                    )
                 }
 
-                Section("مكتبتي") {
-                    if store.books.isEmpty {
-                        Text("لم تُضف كتباً بعد.")
-                    }
-                    ForEach(store.books) { book in
-                        HStack {
-                            VStack(alignment: .leading) {
-                                Text(book.title)
-                                Text("\(book.passages.count) مقطعاً مفهرساً")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            Button("حذف", role: .destructive) { store.remove(book) }
-                        }
-                    }
-                    Button("إضافة كتاب PDF") { importing = true }
-                }
+                librarySection("المكتبة المعتمدة", category: .trusted, button: "إضافة كتاب معتمد PDF")
+                librarySection("خانة الكتب المعادية", category: .hostile, button: "إرفاق كتاب معادٍ PDF")
 
                 if let message = store.message {
                     Section { Text(message) }
@@ -226,10 +216,56 @@ public struct AlBayanView: View {
                 allowsMultipleSelection: true
             ) { outcome in
                 if case .success(let urls) = outcome {
-                    urls.forEach(store.importPDF)
+                    urls.forEach { store.importPDF($0, category: importCategory) }
                 }
             }
         }
         .environment(\.layoutDirection, .rightToLeft)
+    }
+
+    @ViewBuilder
+    private func resultsSection(_ title: String, results: [SearchResult], warning: String?) -> some View {
+        Section(title) {
+            if let warning {
+                Text(warning).font(.headline).foregroundStyle(.red)
+            }
+            ForEach(results) { result in
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("\(result.bookTitle) — صفحة PDF \(result.passage.page)")
+                        .font(.caption.bold())
+                        .foregroundStyle(.secondary)
+                    Text(result.passage.text).textSelection(.enabled)
+                    HStack {
+                        Button("استمع") { store.speak(result.passage.text) }
+                        Button("أوقف الصوت") { store.stopSpeaking() }
+                    }
+                    .buttonStyle(.bordered)
+                }
+                .padding(.vertical, 6)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func librarySection(_ title: String, category: BookCategory, button: String) -> some View {
+        Section(title) {
+            let books = store.books.filter { $0.effectiveCategory == category }
+            if books.isEmpty { Text("لا كتب هنا بعد.") }
+            ForEach(books) { book in
+                HStack {
+                    VStack(alignment: .leading) {
+                        Text(book.title)
+                        Text("\(book.passages.count) مقطعاً مفهرساً")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("حذف", role: .destructive) { store.remove(book) }
+                }
+            }
+            Button(button) {
+                importCategory = category
+                importing = true
+            }
+        }
     }
 }
