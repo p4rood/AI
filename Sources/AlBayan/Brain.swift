@@ -49,11 +49,14 @@ enum BrainValidator {
     }
 }
 
-/// عقل «البيان» الخاص، مكتوب في هذا الكود وحده: لا نموذج لغوي خارجي،
-/// لا أوزان جاهزة، لا embeddings مدربة، لا معاملات ولا تدريب.
-/// محلل عربي خفيف + مرادفات معلنة + مخطط بحث متعدد الصيغ + TF-IDF
-/// داخل المكتبة + قواعد نية وحالة وتحقق معرفات. فهمه للغة الحرة
-/// أضيق من نموذج لغوي بصراحة؛ قوته في الكتب والتحقق والتحكم.
+/// عقل «البيان» الخاص، مكتوب في هذا الكود وحده: لا نموذج لغوي
+/// خارجي ولا أوزان جاهزة من غيرنا. محلل عربي خفيف + مرادفات
+/// معلنة + مخطط بحث متعدد الصيغ + TF-IDF داخل المكتبة + قواعد
+/// نية وحالة وتحقق معرفات، وفوقها نواة عصبية خاصة مدرّبة
+/// (Neural.swift، 1,213,377 معاملاً) للقصد والموضوع والتوجيه
+/// وإعادة ترتيب الأدلة فقط، لا لتوليد آية أو حديث أو حكم.
+/// فهمه للغة الحرة أضيق من نموذج لغوي ضخم بصراحة؛ قوته في
+/// الكتب والتحقق والتحكم.
 enum PrivateBrain {
     enum Intent { case question, lesson, quiz }
 
@@ -304,9 +307,11 @@ enum SheikhDialogue {
         }
 
         // تحية: وحدها تُردّ، ومعها سؤال تُردّ ثم يُعالج السؤال.
-        let greeting = has(["السلام عليكم", "سلام عليكم", "مرحبا",
-                            "اهلا وسهلا", "صباح الخير", "مساء الخير",
-                            "حياك الله", "هلا والله"]) || value == "سلام"
+        let greeting = has(["السلام عليكم", "سلام عليكم", "سلامات",
+                            "مرحبا", "اهلا وسهلا", "صباح الخير",
+                            "مساء الخير", "صبحك الله", "مساك الله",
+                            "حياك الله", "حي الله", "هلا والله",
+                            "يا هلا", "نورت"]) || value == "سلام"
             || value == "هلا"
         if greeting {
             let questionWords = ["حكم", "يجوز", "حلال", "حرام", "من هو",
@@ -369,7 +374,8 @@ enum SheikhDialogue {
                 topicAfter(["في", "عن", "بخصوص", "ناقشني"], normalized: value,
                            original: original)))
         }
-        if ws.count <= 9, has(["انا تعبان", "انا زعلان", "انا حزين",
+        if ws.count <= 9, has(["مبسوط هوايه", "تعبان اليوم",
+                               "ضايج هوايه", "انا تعبان", "انا زعلان", "انا حزين",
                                "انا فرحان", "انا مبسوط", "انا ملان",
                                "انا ضايج", "انا مقهور", "انا خايف",
                                "انا قلقان", "احس بملل", "ضايج اليوم",
@@ -409,7 +415,7 @@ enum SheikhDialogue {
 //
 // ذاكرة محادثة دائمة على الجهاز + تحليل قصد أعمق + تخطيط بحث +
 // ترتيب أدلة وتحقق ذاتي + حوار عام متنوع + اختبار تكيفي.
-// كلها قواعد معلنة في الكود الخاص: لا نموذج لغوي، لا أوزان،
+// قواعد معلنة في الكود الخاص فوق النواة العصبية الخاصة،
 // لا شرح ديني من خارج نصوص الكتب. فهمه الحر أضيق من نموذج
 // لغوي بصراحة، لكنه لا يرمي مقطعاً عشوائياً على كل كلام.
 
@@ -813,15 +819,20 @@ enum SheikhMind {
         let passage: DisplayPassage
         let coverage: Double
         let matched: [String]
+        /// درجة إعادة الترتيب العصبية: تغطية + تشابه تضمين.
+        var neuralScore: Double = 0
         var confidence: String {
             coverage >= 0.8 ? "عالية" : coverage >= 0.5 ? "متوسطة" : "ضعيفة"
         }
     }
 
+    @MainActor
     static func rank(_ passages: [DisplayPassage], query: String,
                      cap: Int) -> (ranked: [RankedEvidence], omitted: Int) {
         let tokens = LibraryStore.tokens(query)
         let groups = PrivateBrain.queryGroups(tokens)
+        let neural = SheikhNeural.shared
+        let queryEmbedding = neural.embedding(of: query)
         var scored: [RankedEvidence] = []
         for passage in passages {
             // تجريد بحثي ينزع حركات القرآن أيضاً، فتطابق الآية
@@ -835,9 +846,19 @@ enum SheikhMind {
             }
             let coverage = groups.isEmpty ? 0
                 : Double(matched.count) / Double(groups.count)
+            let passageEmbedding = neural.embedding(
+                of: passage.heading + " "
+                    + String(passage.text.prefix(700)))
+            let neuralScore = neural.rerankScore(
+                coverage: coverage,
+                cosine: SheikhNeural.cosine(queryEmbedding,
+                                            passageEmbedding),
+                isQuran: passage.bookID == "quran-tanzil",
+                lengthNorm: Double(min(passage.text.count, 700)) / 700)
             scored.append(RankedEvidence(passage: passage,
                                          coverage: coverage,
-                                         matched: matched))
+                                         matched: matched,
+                                         neuralScore: neuralScore))
         }
         scored.sort {
             // القرآن مصدر الدين الأول: آياته تتقدم الكتب، وبينها
@@ -845,6 +866,9 @@ enum SheikhMind {
             let firstQuran = $0.passage.bookID == "quran-tanzil"
             let secondQuran = $1.passage.bookID == "quran-tanzil"
             if firstQuran != secondQuran { return firstQuran }
+            if $0.neuralScore != $1.neuralScore {
+                return $0.neuralScore > $1.neuralScore
+            }
             if $0.coverage != $1.coverage { return $0.coverage > $1.coverage }
             return $0.matched.count > $1.matched.count
         }
@@ -1422,32 +1446,16 @@ enum SheikhDirectAnswer {
         let kindLabel = SheikhKnowledge.kind(
             bookID: verdict.passage.bookID).label
         let line1 = "الدليل \(kindLabel) بلفظ «\(verdict.phrase)»: \(verdict.passage.bookTitle) — \(verdict.passage.locator)\(verdict.passage.provisional ? " (نص رقمي مؤقت غير مدقق)" : "")."
-        // قيد مهم واحد بسطر: خلاف ظاهر لا يُخفى، أو تنزيل
-        // الحكم على شخص، أو شرط/استثناء السائل، أو حدّ النص.
-        let opposing: [String: String] = [
-            "haram": "halal", "halal": "haram",
-            "wajib": "makruh", "kufr": "halal",
-        ]
+        // قيد مهم واحد بسطر. الخلاف لا يُذكر إلا بسجل صريح
+        // في الكتب يسمّي الأقوال والقائلين ومرجعهم؛ النص
+        // الواضح يُجاب بحزم، ولفظ حلال بجانب حرام في نص
+        // واحد ليس خلافاً ولا يُقدَّم كذلك أبداً.
         var line2 = "هذا حكم النص على الفعل؛ تنزيله على شخص بعينه يحتاج تحقق حاله وشروطه، فلا أطلقه من سؤال عام."
-        if let opposite = opposing[verdict.kind] {
-            let phrases = SheikhKnowledge.rulingPhrases
-                .first { $0.id == opposite }?.phrases ?? []
-            let subjectForms = PrivateBrain.queryGroups(subjectTokens)
-                .flatMap { $0 }
-            let hasOpposing = ranked.contains { item in
-                item.passage.id != verdict.passage.id
-                    && phrases.contains(where: { phrase in
-                        QuranText.searchNormalized(item.passage.text)
-                            .contains(phrase)
-                    })
-                    && subjectForms.contains(where: { form in
-                        QuranText.searchNormalized(item.passage.text)
-                            .contains(form)
-                    })
-            }
-            if hasOpposing {
-                line2 = "تنبيه أمانة: في كتبك أيضاً لفظ ظاهر مخالف في «المزيد من الأدلة»، لا أخفيه؛ قارنه بمرجعه قبل التنزيل."
-            }
+        if let disagreement = SheikhThinker.explicitDisagreement(
+            in: ranked, subjectTokens: subjectTokens) {
+            line2 = "في كتبك سجل صريح يذكر خلافاً بأقواله وقائليه: "
+                + "\(disagreement.bookTitle) — \(disagreement.locator)، "
+                + "وهو في «المزيد من الأدلة» بنصه؛ لا أخفيه ولا أزيد عليه."
         }
         if SheikhMind.isConditional(value) {
             line2 = "انتبه لشرطك في السؤال وطبّقه على لفظ النص كما هو؛ ما لم يذكره النص لا أثبته له."

@@ -129,6 +129,7 @@ struct ChatMessage: Identifiable {
 @MainActor
 final class AppModel: ObservableObject {
     let store = LibraryStore()
+    let neural = SheikhNeural.shared
     let quran = QuranStore.shared
     let voice = VoiceController()
     let external = ExternalStore()
@@ -250,6 +251,11 @@ final class AppModel: ObservableObject {
         note("رجع المقطع: \(passage.bookTitle) — \(passage.locator).")
     }
     private var cancellables: Set<AnyCancellable> = []
+    private var lastInteraction = Date()
+    private var bookLearnCursors: [String: Int] = {
+        UserDefaults.standard.dictionary(
+            forKey: "sheikhNeural.bookCursors") as? [String: Int] ?? [:]
+    }()
 
     init() {
         store.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
@@ -257,6 +263,8 @@ final class AppModel: ObservableObject {
         voice.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
         external.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
+        neural.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
         quran.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
@@ -271,6 +279,48 @@ final class AppModel: ObservableObject {
         // المحادثة والكيبورد والصوت حاضرون فوراً ولا ينتظرونه.
         let quranStore = quran
         Task { await quranStore.ensureLoaded() }
+        // تعلّم النواة من كتبه المحمّلة والتطبيق مفتوح وخامل
+        // فقط، بدفعات صغيرة وتقدم ظاهر في الإعدادات.
+        Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 25_000_000_000)
+                await self?.idleNeuralLearning()
+            }
+        }
+    }
+
+    /// دفعة تعلّم خاملة واحدة: لا أثناء تفاعل أو جواب أو
+    /// صوت، ولا مع حرارة خطرة أو بطارية ضعيفة، ولا من
+    /// القرآن ولا الويب ولا المحادثة؛ من عقد كتبه وحدها.
+    private func idleNeuralLearning() async {
+        guard neural.idleLearningAllowed, activity == nil,
+              !isAnswering, !voice.isListening, !voice.isSpeaking,
+              !voice.isLiveCall,
+              Date().timeIntervalSince(lastInteraction) > 45
+        else { return }
+        for book in Catalog.books
+        where book.id != "quran-tanzil"
+            && store.installed[book.id] != nil {
+            let nodes = await store.knowledgeNodes(bookID: book.id)
+            guard !nodes.isEmpty else { continue }
+            var cursor = bookLearnCursors[book.id] ?? 0
+            if cursor >= nodes.count { continue }
+            let batch = Array(nodes[cursor..<min(cursor + 12, nodes.count)])
+            cursor += batch.count
+            bookLearnCursors[book.id] = cursor
+            UserDefaults.standard.set(
+                bookLearnCursors, forKey: "sheikhNeural.bookCursors")
+            let examples = batch.map { node in
+                (text: node.chapter + " "
+                     + node.fingerprint.joined(separator: " "),
+                 topic: NeuralTopic.fromKnowledgeTopic(
+                     node.topics.first ?? ""))
+            }
+            neural.learnBookBatch(
+                bookTitle: book.title, examples: examples,
+                progress: "تقدم \(cursor) من \(nodes.count) عقدة")
+            return
+        }
     }
 
     func perform(_ action: AppAction) async {
@@ -356,6 +406,8 @@ final class AppModel: ObservableObject {
     func handle(_ raw: String, speakAnswer: Bool = false) async {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
+        lastInteraction = Date()
+        neural.noteInteraction()
         activity = .thinking
         defer { activity = nil }
         messages.append(ChatMessage(isUser: true, text: text))
@@ -576,14 +628,24 @@ final class AppModel: ObservableObject {
             if words.count <= 4 {
                 if value.contains("كتب") || value.contains("حكم") || value.contains("دليل") {
                     pendingClarification = nil
+                    neural.learnCorrection(
+                        text: pending, intent: .religious,
+                        topic: neural.predict(
+                            text: pending,
+                            hasLastTopic: memory.topic != nil,
+                            lastTopicReligious: lastTopicReligious).topic)
                     await answer(pending, speakAnswer: speakAnswer); return
                 }
                 if value.contains("ناقش") || value.contains("نتناقش") || value.contains("نتكلم") {
                     pendingClarification = nil
+                    neural.learnCorrection(
+                        text: pending, intent: .discussion, topic: .general)
                     await startDiscussion(topic: pending, speakAnswer: speakAnswer); return
                 }
                 if value.contains("ويب") || value.contains("معلوم") || value.contains("نت") {
                     pendingClarification = nil
+                    neural.learnCorrection(
+                        text: pending, intent: .fact, topic: .personFact)
                     await answerWeb(pending, original: pending,
                                     speakAnswer: speakAnswer); return
                 }
@@ -657,6 +719,82 @@ final class AppModel: ObservableObject {
             await handleDialogue(dialogue.kind, original: text,
                                  speakAnswer: speakAnswer)
             return
+        }
+
+        // مستشار عصبي بعد الحوار والقواعد والحارس: يلتقط
+        // الصياغات غير المحفوظة فقط بثقة عالية، ولا يلغي
+        // حارس دين ولا أمر تطبيق ولا سؤال شخصية محروساً.
+        let commandWords = ["افتح", "ارجع", "اغلق", "اوقف", "احذف",
+                            "اسكت", "الرئيسيه", "الاعدادات"]
+        if !commandWords.contains(where: { value.contains($0) }) {
+            let plan = SheikhThinker.plan(
+                text: text, memory: memory,
+                lastTopicReligious: lastTopicReligious)
+            let prediction = plan.prediction
+            let wordCount = SheikhDialogue.words(value).count
+            switch prediction.intent {
+            case .greeting, .social
+                where prediction.intentConfidence >= 0.70
+                    && wordCount <= 8
+                    && !SheikhDialogue.isReligious(value):
+                await replyDialogue(
+                    prediction.intent == .greeting
+                        ? "وعليكم السلام ورحمة الله وبركاته يا شيخ. حياك الله، شنو ببالك اليوم؟"
+                        : "حياك الله يا شيخ، أنا وياك. شنو تريد: سؤال من كتبك، لو نقاش، لو واقعة أبحث عنها بمصادر؟",
+                    speakAnswer: speakAnswer)
+                return
+            case .followUp
+                where prediction.intentConfidence >= 0.65
+                    && wordCount <= 9 && memory.topic != nil:
+                let resolved = (memory.topic ?? "") + " " + text
+                if lastTopicReligious {
+                    await answer(resolved, speakAnswer: speakAnswer)
+                } else if discussionTopic != nil {
+                    memory.discussionTurn += 1
+                    saveMemory()
+                    await replyDialogue(
+                        SheikhMind.discussionReply(
+                            topic: memory.topic ?? resolved,
+                            userText: text, memory: memory),
+                        speakAnswer: speakAnswer)
+                } else {
+                    await answerWeb(resolved, original: resolved,
+                                    speakAnswer: speakAnswer)
+                }
+                return
+            case .lesson, .quiz
+                where prediction.intentConfidence >= 0.75
+                    && prediction.topic != .general:
+                let prefix = prediction.intent == .lesson
+                    ? "درس " : "اختبرني في "
+                await answer(prefix + prediction.topic.label + " " + text,
+                             speakAnswer: speakAnswer)
+                return
+            case .religious
+                where prediction.intentConfidence >= 0.70
+                    && (prediction.topic != .general
+                        || value.contains("حكم")
+                        || value.contains("يجوز")
+                        || value.contains("حلال")
+                        || value.contains("حرام"))
+                    && !WebIntent.isPersonQuestion(value):
+                await answer(text, speakAnswer: speakAnswer)
+                return
+            case .person, .fact
+                where prediction.intentConfidence >= 0.75
+                    && !SheikhDialogue.isReligious(value)
+                    && !WebIntent.hasReligiousGuard(value)
+                    && !["سلام", "هلا", "مرحبا", "صباح", "مساء",
+                         "مبسوط", "تعبان", "زعلان", "ضايج", "فرحان",
+                         "تكلمنا", "ذاكرتك", "تتذكر", "حفظت عني",
+                         "موضوعنا"].contains(where: {
+                             value.contains($0) }):
+                await answerWeb(text, original: text,
+                                speakAnswer: speakAnswer)
+                return
+            default:
+                break
+            }
         }
 
         if value.contains("تراجع") {
@@ -847,7 +985,7 @@ final class AppModel: ObservableObject {
                 speakAnswer: speakAnswer)
         case .identity:
             await replyDialogue(
-                SheikhUniversal.identityLine + " عقل خاص مكتوب في كود هذا التطبيق، محلل عربي وبحث في كتبك وحالة تطبيق وقواعد حوار، لا نموذج لغوي خارجي ولا أوزان جاهزة. حلالي وحرامي من القرآن وكتبك المضافة فقط بنصها ومرجعها لا من الويب، والوقائع والأشخاص والقوانين أبحث عنها وأقرأ مصادرها في الويب المعزول. حواري الحر أضيق من نموذج لغوي، فلا أدّعي ما لا أملك.",
+                SheikhUniversal.identityLine + " عقل خاص مكتوب في كود هذا التطبيق، محلل عربي وبحث في كتبك وحالة تطبيق وقواعد حوار، وفوقها نواة عصبية خاصة درّبناها نحن من الصفر فيها 1,213,377 معاملاً لفهم القصد والموضوع والتوجيه وترتيب الأدلة فقط، لا نموذج لغوي خارجي ولا مليار معامل ولا توليد آيات أو أحكام؛ دقتها على صياغات محجوبة لم ترها قصد 75.8٪ و73.3٪، فهي مستشار توجيه تحرسه القواعد لا عالم معصوم. حلالي وحرامي من القرآن وكتبك المضافة فقط بنصها ومرجعها لا من الويب، والوقائع والأشخاص والقوانين أبحث عنها وأقرأ مصادرها في الويب المعزول. حواري الحر أضيق من نموذج لغوي، فلا أدّعي ما لا أملك.",
                 speakAnswer: speakAnswer)
         case .capabilities:
             await replyDialogue(
@@ -1497,7 +1635,16 @@ final class AppModel: ObservableObject {
         // والحديث معاً لا مقاطع حول الموضوع فقط.
         var trusted: [DisplayPassage] = []
         var seenIDs: Set<String> = []
-        for searchQuery in SheikhDirectAnswer.searchQueries(query) {
+        // تفكير متعدد المراحل: تفسيرات واستعلامات من القصد
+        // والموضوع والكيانات تضاف لاستعلامات لفظ الدليل،
+        // والنتائج من السجلات وحدها بمعرفاتها.
+        let plan = SheikhThinker.plan(
+            text: query, memory: memory, lastTopicReligious: true)
+        var allQueries = SheikhDirectAnswer.searchQueries(query)
+        for extra in plan.queries where !allQueries.contains(extra) {
+            allQueries.append(extra)
+        }
+        for searchQuery in Array(allQueries.prefix(8)) {
             let found = await store.search(
                 searchQuery, category: .trusted,
                 onBook: { [weak self] title in
