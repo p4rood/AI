@@ -297,7 +297,7 @@ final class VoiceController: NSObject, ObservableObject, AVSpeechSynthesizerDele
         // عليهم السلام ورموز الدين بصوت شيخ أبداً، ولا تكرار
         // لألفاظ سب معادية. الاقتباس الموثوق المعروض حرفي؛
         // الحارس على ما يُنطق وحده.
-        let clean = SheikhGuard.sanitizeGenerated(text)
+        let clean = SheikhDoctrineGuard.sanitizeSpeech(text)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return }
         if liveTurnInProgress, !isLiveCall { return }

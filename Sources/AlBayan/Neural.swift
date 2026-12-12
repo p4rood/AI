@@ -823,16 +823,10 @@ enum SheikhThinker {
     nonisolated static func explicitDisagreement(
         in ranked: [SheikhMind.RankedEvidence],
         subjectTokens: [String]) -> DisplayPassage? {
-        let markers = ["اختلف العلماء", "اختلف الفقهاء", "اختلف اهل العلم",
-                       "ذهب بعضهم", "قال بعضهم", "قولان في المساله",
-                       "روايتان عن", "فيه خلاف مشهور"]
-        let subjectForms = PrivateBrain.queryGroups(subjectTokens)
-            .flatMap { $0 }
-        return ranked.first { item in
-            let text = QuranText.searchNormalized(item.passage.text)
-            return markers.contains(where: { text.contains($0) })
-                && (subjectForms.isEmpty
-                    || subjectForms.contains(where: { text.contains($0) }))
-        }?.passage
+        // الحارس الديني وحده يحسم: سجل صريح يسمي الخلاف
+        // وأقواله وقائليه أو مذاهبهم ومرجعه، وإلا لا خلاف.
+        SheikhDoctrineGuard.explicitDisagreement(
+            in: ranked.map { $0.passage },
+            subjectTokens: subjectTokens)
     }
 }

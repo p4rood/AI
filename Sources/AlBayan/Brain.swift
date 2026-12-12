@@ -1153,6 +1153,14 @@ enum SheikhDirectAnswer {
             queries.append("اعبدوا الله ولا تشركوا به شيئا")
             queries.append("فاعلم أنه لا إله إلا الله")
         }
+        // أصول ومسائل أساسية: استعلامات وصول إلى سجلاتها في
+        // القرآن والكتب المحملة، والحكم من السجل الراجع وحده.
+        for topic in SheikhDoctrineGuard.foundationTopics(
+            inQuestion: query) {
+            for extra in topic.queries where !queries.contains(extra) {
+                queries.append(extra)
+            }
+        }
         return queries
     }
 
@@ -1456,6 +1464,12 @@ enum SheikhDirectAnswer {
             line2 = "في كتبك سجل صريح يذكر خلافاً بأقواله وقائليه: "
                 + "\(disagreement.bookTitle) — \(disagreement.locator)، "
                 + "وهو في «المزيد من الأدلة» بنصه؛ لا أخفيه ولا أزيد عليه."
+        } else if let ijma = SheikhDoctrineGuard.explicitIjma(
+            in: ranked.map { $0.passage },
+            subjectTokens: subjectTokens) {
+            line2 = "في كتبك سجل صريح يذكر إجماعاً بلفظه: "
+                + "\(ijma.bookTitle) — \(ijma.locator)، "
+                + "وهو في «المزيد من الأدلة» بنصه؛ لا أدّعي إجماعاً من عندي."
         }
         if SheikhMind.isConditional(value) {
             line2 = "انتبه لشرطك في السؤال وطبّقه على لفظ النص كما هو؛ ما لم يذكره النص لا أثبته له."

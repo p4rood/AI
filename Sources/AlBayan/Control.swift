@@ -542,6 +542,24 @@ final class AppModel: ObservableObject {
             return
         }
 
+        // جماعة أو فرقة أو حزب: كيانها من مصادرها الرسمية أولاً
+        // ثم المستقلة، وقياس كل نقطة موثقة إلى القرآن وكتبه.
+        if SheikhDoctrineGuard.isGroupQuestion(normalized: value) {
+            var topic = text
+            for marker in ["ما حكم", "شنو حكم", "حكم", "ما عقيدة",
+                           "شنو عقيدة", "معتقدات", "معتقد", "رأيك في",
+                           "شنو رأيك في", "من هم", "شنو هم", "هل هم"] {
+                topic = topic.replacingOccurrences(of: marker, with: " ")
+            }
+            topic = topic.trimmingCharacters(
+                in: CharacterSet.whitespaces.union(
+                    CharacterSet(charactersIn: "؟?،.:«»")))
+            await answerBelief(topic.isEmpty ? text : topic,
+                               original: text,
+                               speakAnswer: speakAnswer)
+            return
+        }
+
         // مقارنة معتقدات: معتقد غيره من مصادره العامة الظاهرة،
         // والنقد والحكم والرد من كتب المستخدم وحدها.
         if let belief = SheikhUniversal.beliefTopic(
@@ -1155,7 +1173,14 @@ final class AppModel: ObservableObject {
         var lines: [String] = []
         if let direct = SheikhUniversal.webDirectAnswer(
             outcome.records, query: query) {
-            lines.append(direct)
+            // حكم ديني من الويب لا يُعرض حكماً؛ الويب وقائع فقط
+            // والحكم من مقاطع الكتب المرفقة وحدها.
+            let shown = religious
+                ? SheikhDoctrineGuard.stripExternalRulings(direct)
+                : direct
+            lines.append(shown.isEmpty
+                ? "يا شيخ، ما قرأته في الويب عن «\(query)» حكم ديني من خارج كتبك، فلا أعرضه حكماً؛ مصادره مرفقة للواقعة فقط."
+                : shown)
         } else if outcome.records.isEmpty {
             lines.append(outcome.failures.isEmpty
                 ? "يا شيخ، بحثت في الويب فعلاً عن «\(query)» ولم ترجع نتيجة كافية، وهذا لا يعني عدم الوجود، ولن أخترع جواباً."
@@ -1254,11 +1279,9 @@ final class AppModel: ObservableObject {
                             "\($0.bookTitle) — \($0.locator)" })
         saveMemory()
         messages.append(ChatMessage(
-            isUser: false, text: lines.joined(separator: "
-"),
+            isUser: false, text: lines.joined(separator: "\n"),
             passages: passages))
-        memory.recordAssistant(lines.joined(separator: "
-"))
+        memory.recordAssistant(lines.joined(separator: "\n"))
         saveMemory()
         if speakAnswer {
             if let first = passages.first {
@@ -1393,11 +1416,14 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// مقارنة معتقدات: أولاً معتقد غيره من مصادره العامة
-    /// الظاهرة بمصدر وتاريخ، منسوباً إليها لا متبنى ولا مشهّراً
-    /// به بلا مصدر؛ ثانياً النقد والحكم والرد من كتب المستخدم
-    /// المضافة وحدها باقتباس حرفي ومرجع؛ ثالثاً من الصح بحسب
-    /// كتبه، وإن غاب الدليل «لم أجده في مكتبتك» بلا اختراع.
+    /// قياس جماعة أو فرقة أو حزب أو معتقد: تحديد الكيان كما
+    /// قاله المستخدم، ثم معتقداتها من مصادرها الرسمية وكتبها
+    /// وبياناتها أولاً ثم مصادر مستقلة، لا خصومها أو المقتطفات
+    /// وحدها؛ كل نقطة بتاريخ ورابط وتمييز رسمي حالي من تاريخي
+    /// وفردي ومزعوم، ثم قياسها إلى القرآن والسنة في كتبه
+    /// باقتباس ومرجع: وافقت أو خالفت أو لم يثبت أو لم أجده.
+    /// الحكم على المعتقد والفعل الموثق، وتطبيقه على شخص بعينه
+    /// بقيوده في الكتب، بلا تعميم على كل فرد ولا تهديد.
     private func answerBelief(_ topic: String, original: String,
                               speakAnswer: Bool) async {
         lastTopic = topic
@@ -1407,56 +1433,96 @@ final class AppModel: ObservableObject {
         defer { isAnswering = false; activity = nil }
         let outcome = await searchExternal(
             topic, deep: true,
-            variants: ["\(topic) معتقداتهم من مصادرهم الرسمية",
-                       "\(topic) عقيدة معتقدات مصدر",
-                       topic])
-        let found = await store.search(
+            variants: SheikhDoctrineGuard.groupQueries(topic: topic))
+        let claims = SheikhDoctrineGuard.groupClaims(
+            from: outcome.records)
+        // لكل نقطة موثقة بحثها في الكتب بكلماتها، لا موضوع عام.
+        var passages: [DisplayPassage] = []
+        var seenIDs: Set<String> = []
+        let baseFound = await store.search(
             topic, category: .trusted,
             onBook: { [weak self] title in
                 self?.activity = .searchingBook(title)
             })
+        for passage in baseFound where !seenIDs.contains(passage.id) {
+            seenIDs.insert(passage.id)
+            passages.append(passage)
+        }
+        for claim in claims.prefix(3) {
+            let keywords = SheikhMind.keywords(
+                from: claim.claim, limit: 6).joined(separator: " ")
+            guard !keywords.isEmpty else { continue }
+            let found = await store.search(
+                keywords, category: .trusted,
+                onBook: { [weak self] title in
+                    self?.activity = .searchingBook(title)
+                })
+            for passage in found where !seenIDs.contains(passage.id) {
+                seenIDs.insert(passage.id)
+                passages.append(passage)
+            }
+        }
         activity = .verifying
         let ranked = SheikhMind.selfCheck(
-            SheikhMind.rank(found, query: topic, cap: 4).ranked)
-        let passages = ranked.map { $0.passage }
+            SheikhMind.rank(passages, query: topic, cap: 6).ranked)
+        passages = ranked.map { $0.passage }
         lastResults = passages
         var lines = [SheikhUniversal.identityLine]
-        lines.append("يا شيخ، أفصل لك في «\(topic)» ثلاثة أشياء لا أخلطها:")
-        if outcome.records.isEmpty {
-            lines.append("أولاً — معتقداتهم من مصادرهم: بحثت خلف الكواليس ولم أجد مصدراً عاماً كافياً، فلن أنسب إليهم معتقداً بلا مصدر ولا أشهّر بهم.")
+        let specified = ["العراق", "سوريا", "لبنان", "مصر", "فلسطين",
+                         "اليمن", "الاردن", "الأردن", "السعودية",
+                         "ايران", "إيران", "تركيا"]
+            .contains { original.contains($0) }
+            || original.contains(where: { $0.isNumber })
+        lines.append("يا شيخ، الكيان كما سمّيته أنت: «\(topic)»."
+            + (specified
+                ? ""
+                : " لم تحدد بلداً أو زمناً أو فصيلاً، فإن تعددت فصائل بهذا الاسم حدّدها؛ لن أعمم نتيجة فصيل على غيره."))
+        if claims.isEmpty {
+            lines.append("أولاً — معتقداتهم من مصادرهم: بحثت بعدة استعلامات في مصادرهم الرسمية ثم المستقلة ولم أجد نقطة موثقة كافية بجملة منسوبة لمصدرها، فلن أنسب إليهم معتقداً بلا مصدر ولا أشهّر بهم ولا آخذ كلام خصومهم وحده.")
         } else {
-            lines.append("أولاً — معتقداتهم كما تعرضها مصادرهم العامة الظاهرة المرفقة بعناوينها وروابطها وتواريخها، منسوبة إليها لا أتبناها ولا أزيد عليها. فرّق بين مصدرهم الرسمي وكلام غيرهم عنهم، وانتبه للتعارض:")
-            let synthesis = SheikhUniversal.webSynthesis(
-                outcome.records, query: topic)
-            if !synthesis.isEmpty { lines.append(synthesis) }
+            lines.append("أولاً — نقاط موثقة من مصادرها، الرسمي أولاً ثم المستقل، كل نقطة بمصدرها وتاريخها ورابطها المرفق، منسوبة إليه لا أتبناها:")
+            for (index, claim) in claims.enumerated() {
+                let date = claim.record.publishedDate
+                    ?? "بلا تاريخ نشر ظاهر"
+                lines.append("\(index + 1). [\(claim.sourceClass)؛ \(date)] «\(claim.claim)» — \(claim.record.title)")
+            }
+            lines.append("ما وُسم ادعاءً غير مثبت أو مستقلاً فليس كالرسمي، وما كان فردياً أو تاريخياً لا أجعله معتقد الجماعة الحالي كله.")
         }
         if !outcome.failures.isEmpty {
             lines.append("تعذّر في البحث: \(outcome.failures.joined(separator: "؛ ")).")
         }
-        if passages.isEmpty {
-            lines.append("ثانياً — الرد من القرآن وكتبك: لم أجده في مكتبتك، فلن أخترع نقداً دينياً من الويب ولا من عندي، ولن أقول من الصح بلا دليل من القرآن وكتبك. جرّب كلمات أقرب للفظ النصوص في موضوع المعتقد.")
+        if claims.isEmpty || passages.isEmpty {
+            lines.append("ثانياً — القياس إلى القرآن وكتبك: \(passages.isEmpty ? "لم أجده في مكتبتك لهذا الموضوع" : "لا نقطة موثقة أقيسها")، فلن أخترع حكماً من الويب ولا من عندي. جرّب تحديد الكيان والبلد والفصيل أو كلمات أقرب للفظ النصوص.")
         } else {
-            lines.append("ثانياً — النقد والحكم والرد من القرآن وكتبك المضافة وحدها، ثقة أقوى مقطع \(ranked.first?.confidence ?? "")، والنصوص المرفقة حرفية بمراجعها وهي الحكم لا كلامي ولا كلام الويب:")
-            for passage in passages {
-                lines.append("• \(passage.bookTitle) — \(passage.locator)")
+            lines.append("ثانياً — قياس كل نقطة موثقة إلى القرآن والسنة في كتبك المحملة وحدها، والنصوص المرفقة حرفية بمراجعها وهي الحكم لا كلامي ولا كلام الويب:")
+            for (index, claim) in claims.enumerated() {
+                lines.append("\(index + 1). \(SheikhDoctrineGuard.measure(claim: claim.claim, evidence: passages))")
             }
-            lines.append("ثالثاً — من الصح؟ بحسب القرآن وكتبك المضافة: الحق ما دل عليه لفظ نصوصها المرفقة، فما خالفها من المعتقد المعروض مردود بها، وما لم تمسّه النصوص لا أحمّلها إياه. اقرأ النص وقارنه بنفسك يا شيخ، وقل «هات الدليل» لأعيد أقواها أو «درس» أعلّمك منه.")
         }
-        lines.append("تنبيه القرآن: آياتي من نص Tanzil العثماني 1.1 المحفوظ حرفياً بسورة ورقم، لا من الويب؛ والرد من القرآن وكتبك المضافة وحدها.")
+        lines.append("ثالثاً — الحكم على المعتقد والفعل الموثق أعلاه وحده؛ لا تعميم على كل فرد، وتطبيقه على شخص بعينه بقيوده وشروطه في كتبك، ولا تهديد ولا سب. ما لم تثبته المصادر أو لم تمسّه نصوص كتبك أقول فيه لم يثبت أو لم أجده، بلا تدليس.")
+        let reviewed = SheikhDoctrineGuard.review(
+            question: original,
+            generated: lines.joined(separator: "\n"),
+            evidence: passages, more: [],
+            externalTexts: outcome.records.map {
+                $0.title + " " + $0.snippet
+            })
         memory.remember(
             topic: topic,
             sources: outcome.records.map {
-                "\($0.title) — \($0.urlString)" }
-                + passages.map { "\($0.bookTitle) — \($0.locator)" })
+                "\($0.title) — \($0.urlString)"
+            } + passages.map { "\($0.bookTitle) — \($0.locator)" })
         saveMemory()
         messages.append(ChatMessage(
-            isUser: false, text: lines.joined(separator: "\n"),
-            passages: passages, externalRecords: outcome.records))
-        memory.recordAssistant(lines.joined(separator: "\n"))
+            isUser: false, text: reviewed.text,
+            passages: Array(passages.prefix(2)),
+            morePassages: Array(passages.dropFirst(2)),
+            externalRecords: outcome.records))
+        memory.recordAssistant(reviewed.text)
         saveMemory()
         if speakAnswer {
             await voice.speakAndWait(
-                String(lines.joined(separator: " ").prefix(900)))
+                String(reviewed.text.prefix(900)))
         }
     }
 
@@ -1489,14 +1555,18 @@ final class AppModel: ObservableObject {
                         sources: passages.map {
                             "\($0.bookTitle) — \($0.locator)" })
         saveMemory()
+        let reviewed = SheikhDoctrineGuard.review(
+            question: original,
+            generated: lines.joined(separator: "\n"),
+            evidence: passages)
         messages.append(ChatMessage(
-            isUser: false, text: lines.joined(separator: "\n"),
+            isUser: false, text: reviewed.text,
             passages: passages))
-        memory.recordAssistant(lines.joined(separator: "\n"))
+        memory.recordAssistant(reviewed.text)
         saveMemory()
         if speakAnswer {
             await voice.speakAndWait(
-                String(lines.joined(separator: " ").prefix(800)))
+                String(reviewed.text.prefix(800)))
         }
     }
 
@@ -1573,14 +1643,26 @@ final class AppModel: ObservableObject {
             sources: records.map { "\($0.title) — \($0.urlString)" }
                 + passages.map { "\($0.bookTitle) — \($0.locator)" })
         saveMemory()
+        let reviewed = claim.religious
+            ? SheikhDoctrineGuard.review(
+                question: claim.claim,
+                generated: lines.joined(separator: "\n"),
+                evidence: passages,
+                externalTexts: records.map {
+                    $0.title + " " + $0.snippet
+                })
+            : nil
         messages.append(ChatMessage(
-            isUser: false, text: lines.joined(separator: "\n"),
+            isUser: false,
+            text: reviewed?.text ?? lines.joined(separator: "\n"),
             passages: passages, externalRecords: records))
-        memory.recordAssistant(lines.joined(separator: "\n"))
+        memory.recordAssistant(
+            reviewed?.text ?? lines.joined(separator: "\n"))
         saveMemory()
         if speakAnswer {
-            await voice.speakAndWait(
-                String(lines.joined(separator: " ").prefix(900)))
+            await voice.speakAndWait(String(
+                (reviewed?.text ?? lines.joined(separator: " "))
+                    .prefix(900)))
         }
     }
 
@@ -1614,13 +1696,17 @@ final class AppModel: ObservableObject {
                         sources: allPassages.map {
                             "\($0.bookTitle) — \($0.locator)" })
         saveMemory()
+        let reviewed = SheikhDoctrineGuard.review(
+            question: "\(first) و\(second)",
+            generated: lines.joined(separator: "\n"),
+            evidence: allPassages)
         messages.append(ChatMessage(isUser: false,
-                                    text: lines.joined(separator: "\n"),
+                                    text: reviewed.text,
                                     passages: allPassages))
-        memory.recordAssistant(lines.joined(separator: "\n"))
+        memory.recordAssistant(reviewed.text)
         saveMemory()
         if speakAnswer {
-            await voice.speakAndWait(lines.joined(separator: " "))
+            await voice.speakAndWait(reviewed.text)
         }
     }
 
@@ -1691,12 +1777,16 @@ final class AppModel: ObservableObject {
                                keywords: SheikhMind.keywords(from: first.text),
                                level: memory.quizLevel)
             }
-            messages.append(ChatMessage(isUser: false, text: text,
-                                        passages: [first],
-                                        hostilePassages: []))
-            memory.recordAssistant(text)
+            let reviewedLesson = SheikhDoctrineGuard.review(
+                question: query, generated: text, evidence: [first])
+            messages.append(ChatMessage(
+                isUser: false, text: reviewedLesson.text,
+                passages: [first], hostilePassages: []))
+            memory.recordAssistant(reviewedLesson.text)
             saveMemory()
-            if speakAnswer { await voice.speakAndWait(text) }
+            if speakAnswer {
+                await voice.speakAndWait(reviewedLesson.text)
+            }
             return
         }
         // جواب مباشر أولاً من لفظ نص راجع بمعرفه، ثم دليل أو
@@ -1715,19 +1805,31 @@ final class AppModel: ObservableObject {
             }
         let more = related + direct.more
         lastResults = direct.primary + more
+        // حارس ديني شامل قبل العرض والنطق: إن خالف الجواب
+        // سجلاً أو ميّع نصاً واضحاً أو قبل مقدمة موجهة أعيد
+        // بناؤه من السجلات، ولا يخرج بصوته ما حُذف من عرضه.
+        let reviewed = SheikhDoctrineGuard.review(
+            question: query, generated: text,
+            evidence: direct.primary, more: more,
+            includeFoundationLine: true)
         messages.append(ChatMessage(
-            isUser: false, text: text,
+            isUser: false, text: reviewed.text,
             passages: direct.primary,
             morePassages: more,
             hostilePassages: Array(hostile.prefix(2))))
-        memory.recordAssistant(text)
+        memory.recordAssistant(reviewed.text)
         saveMemory()
         if speakAnswer {
-            let evidence = direct.primary.first.map {
-                " والدليل من \($0.bookTitle)، \($0.locator): \(String($0.text.prefix(320)))"
-            } ?? ""
-            await voice.speakAndWait(
-                String((direct.headline + evidence).prefix(900)))
+            if reviewed.rebuilt || !reviewed.violations.isEmpty {
+                await voice.speakAndWait(
+                    String(reviewed.text.prefix(900)))
+            } else {
+                let evidence = direct.primary.first.map {
+                    " والدليل من \($0.bookTitle)، \($0.locator): \(String($0.text.prefix(320)))"
+                } ?? ""
+                await voice.speakAndWait(
+                    String((direct.headline + evidence).prefix(900)))
+            }
         }
     }
 

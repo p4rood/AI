@@ -275,7 +275,8 @@ final class ExternalStore: ObservableObject {
             return outcome
         }
         let queries = deep
-            ? Array((customVariants ?? Self.queryVariants(for: trimmed)).prefix(3))
+            ? Array((customVariants ?? Self.queryVariants(for: trimmed))
+                .prefix(customVariants == nil ? 3 : 5))
             : [trimmed]
 
         onPhase?(.searching)
