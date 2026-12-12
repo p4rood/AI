@@ -1,271 +1,419 @@
-import AVFoundation
-import Foundation
-import PDFKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-struct Passage: Codable, Identifiable {
-    var id = UUID()
-    let page: Int
-    let text: String
-}
-
-enum BookCategory: String, Codable {
-    case trusted
-    case hostile
-}
-
-struct Book: Codable, Identifiable {
-    var id = UUID()
-    let title: String
-    let passages: [Passage]
-    // Optional so libraries saved by 0.1.1 still decode.
-    var category: BookCategory? = .trusted
-    var effectiveCategory: BookCategory { category ?? .trusted }
-}
-
-struct SearchResult: Identifiable {
-    let category: BookCategory
-    let bookTitle: String
-    let passage: Passage
-    let score: Int
-    var id: UUID { passage.id }
-}
-
-final class LibraryStore: ObservableObject {
-    @Published private(set) var books: [Book] = []
-    @Published var message: String?
-
-    private let synthesizer = AVSpeechSynthesizer()
-
-    private var fileURL: URL {
-        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("albayan-library.json")
-    }
-
-    init() {
-        if let data = try? Data(contentsOf: fileURL),
-           let saved = try? JSONDecoder().decode([Book].self, from: data) {
-            books = saved
-        }
-    }
-
-    func importPDF(_ url: URL, category: BookCategory) {
-        let scoped = url.startAccessingSecurityScopedResource()
-        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-
-        guard let document = PDFDocument(url: url) else {
-            message = "تعذّرت قراءة ملف PDF."
-            return
-        }
-
-        var passages: [Passage] = []
-        for index in 0..<document.pageCount {
-            guard let raw = document.page(at: index)?.string else { continue }
-            let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !text.isEmpty else { continue }
-            for chunk in Self.chunks(text) {
-                passages.append(Passage(page: index + 1, text: chunk))
-            }
-        }
-
-        guard !passages.isEmpty else {
-            message = "لا يوجد نص قابل للاستخراج في هذا الملف. قد يكون مصوراً ويحتاج OCR."
-            return
-        }
-
-        let title = url.deletingPathExtension().lastPathComponent
-        books.removeAll { $0.title == title && $0.effectiveCategory == category }
-        books.append(Book(title: title, passages: passages, category: category))
-        books.sort { $0.title < $1.title }
-        save()
-        message = "أُضيف «\(title)» وفُهرس محلياً."
-    }
-
-    func remove(_ book: Book) {
-        books.removeAll { $0.id == book.id }
-        save()
-    }
-
-    func search(_ query: String, category: BookCategory) -> [SearchResult] {
-        let tokens = Self.tokens(query)
-        guard !tokens.isEmpty else { return [] }
-
-        var results: [SearchResult] = []
-        for book in books where book.effectiveCategory == category {
-            for passage in book.passages {
-                let haystack = Self.normalized(passage.text)
-                let matched = tokens.filter { haystack.contains($0) }
-                // Require a meaningful overlap; never fabricate a result.
-                let required = min(tokens.count, max(1, (tokens.count + 1) / 2))
-                guard matched.count >= required else { continue }
-                results.append(SearchResult(category: category, bookTitle: book.title, passage: passage, score: matched.count))
-            }
-        }
-        return Array(results.sorted { $0.score > $1.score }.prefix(12))
-    }
-
-    func speak(_ text: String) {
-        synthesizer.stopSpeaking(at: .immediate)
-        let utterance = AVSpeechUtterance(string: text)
-        utterance.voice = AVSpeechSynthesisVoice.speechVoices()
-            .filter { $0.language.hasPrefix("ar") }
-            .max { $0.quality.rawValue < $1.quality.rawValue }
-            ?? AVSpeechSynthesisVoice(language: "ar-SA")
-        utterance.rate = AVSpeechUtteranceDefaultSpeechRate
-        synthesizer.speak(utterance)
-    }
-
-    func stopSpeaking() {
-        synthesizer.stopSpeaking(at: .immediate)
-    }
-
-    private func save() {
-        do {
-            let data = try JSONEncoder().encode(books)
-            try data.write(to: fileURL, options: .atomic)
-        } catch {
-            message = "تعذّر حفظ المكتبة محلياً."
-        }
-    }
-
-    private static func chunks(_ text: String, size: Int = 1000) -> [String] {
-        var result: [String] = []
-        var start = text.startIndex
-        while start < text.endIndex {
-            let end = text.index(start, offsetBy: size, limitedBy: text.endIndex) ?? text.endIndex
-            result.append(String(text[start..<end]))
-            start = end
-        }
-        return result
-    }
-
-    private static func normalized(_ text: String) -> String {
-        var value = text.folding(
-            options: [.diacriticInsensitive, .caseInsensitive],
-            locale: Locale(identifier: "ar")
-        )
-        for (from, to) in [("إ", "ا"), ("أ", "ا"), ("آ", "ا"), ("ى", "ي"), ("ة", "ه"), ("ـ", "")] {
-            value = value.replacingOccurrences(of: from, with: to)
-        }
-        return value
-    }
-
-    private static func tokens(_ text: String) -> [String] {
-        Array(Set(normalized(text)
-            .components(separatedBy: CharacterSet.alphanumerics.inverted)
-            .filter { $0.count > 1 }))
-    }
-}
-
 public struct AlBayanView: View {
-    @StateObject private var store = LibraryStore()
-    @State private var query = ""
-    @State private var trustedResults: [SearchResult] = []
-    @State private var hostileResults: [SearchResult] = []
-    @State private var searched = false
-    @State private var importing = false
-    @State private var importCategory = BookCategory.trusted
+    @StateObject private var model = AppModel()
 
     public init() {}
 
     public var body: some View {
-        NavigationStack {
-            List {
-                Section("اسأل مكتبتك") {
-                    TextField("اكتب كلمات من السؤال أو النص", text: $query, axis: .vertical)
-                        .lineLimit(1...4)
-                    Text("شيخك لا يبحث في الويب ولا يوتيوب؛ ينظر في مكتبته فقط.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Button("ابحث في كتبي فقط") {
-                        trustedResults = store.search(query, category: .trusted)
-                        hostileResults = store.search(query, category: .hostile)
-                        searched = true
-                    }
-                    .disabled(query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-
-                    if searched && trustedResults.isEmpty {
-                        Text("لم أجده في مكتبتك.")
-                            .font(.headline)
+        NavigationStack(path: $model.path) {
+            HomeView(model: model)
+                .navigationDestination(for: Route.self) { route in
+                    switch route {
+                    case .library: LibraryView(model: model)
+                    case .conversation: ConversationView(model: model)
+                    case .catalogBook(let id): CatalogBookView(model: model, bookID: id)
+                    case .legacyBook(let id): LegacyBookView(model: model, bookID: id)
+                    case .passage(let passage): PassageView(model: model, passage: passage)
                     }
                 }
-
-                if !trustedResults.isEmpty {
-                    resultsSection("الدليل من المكتبة المعتمدة", results: trustedResults, warning: nil)
-                }
-                if !hostileResults.isEmpty {
-                    resultsSection(
-                        "تحذير: نصوص من خانة الكتب المعادية",
-                        results: hostileResults,
-                        warning: "هذه النصوص لا تُعتمد دليلاً. تُعرض كما هي للفحص والرد عليها من المكتبة المعتمدة فقط."
-                    )
-                }
-
-                librarySection("المكتبة المعتمدة", category: .trusted, button: "إضافة كتاب معتمد PDF")
-                librarySection("خانة الكتب المعادية", category: .hostile, button: "إرفاق كتاب معادٍ PDF")
-
-                if let message = store.message {
-                    Section { Text(message) }
-                }
-            }
-            .navigationTitle("البيان")
-            .fileImporter(
-                isPresented: $importing,
-                allowedContentTypes: [.pdf],
-                allowsMultipleSelection: true
-            ) { outcome in
-                if case .success(let urls) = outcome {
-                    urls.forEach { store.importPDF($0, category: importCategory) }
-                }
-            }
         }
+        .safeAreaInset(edge: .bottom) { CommandBar(model: model) }
         .environment(\.layoutDirection, .rightToLeft)
-    }
-
-    @ViewBuilder
-    private func resultsSection(_ title: String, results: [SearchResult], warning: String?) -> some View {
-        Section(title) {
-            if let warning {
-                Text(warning).font(.headline).foregroundStyle(.red)
-            }
-            ForEach(results) { result in
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("\(result.bookTitle) — صفحة PDF \(result.passage.page)")
-                        .font(.caption.bold())
-                        .foregroundStyle(.secondary)
-                    Text(result.passage.text).textSelection(.enabled)
-                    HStack {
-                        Button("استمع") { store.speak(result.passage.text) }
-                        Button("أوقف الصوت") { store.stopSpeaking() }
-                    }
-                    .buttonStyle(.bordered)
+        .fileImporter(isPresented: $model.importing, allowedContentTypes: [.pdf],
+                      allowsMultipleSelection: true) { outcome in
+            if case .success(let urls) = outcome {
+                Task {
+                    for url in urls { await model.store.importPDF(url, category: model.importCategory) }
                 }
-                .padding(.vertical, 6)
+            }
+        }
+        .confirmationDialog(
+            "حذف «\(model.pendingDelete?.title ?? "")» من هذا الجهاز؟",
+            isPresented: Binding(get: { model.pendingDelete != nil },
+                                 set: { if !$0 { model.pendingDelete = nil } }),
+            titleVisibility: .visible
+        ) {
+            Button("نعم، احذف", role: .destructive) { model.confirmDelete() }
+            Button("إلغاء", role: .cancel) { model.pendingDelete = nil }
+        } message: {
+            Text("لا حذف صامتاً. يمكن تنزيل الكتاب مجدداً أو استبدال طبعته لاحقاً.")
+        }
+        .confirmationDialog(
+            "حذف هذه الصفحة من نسختك المحلية؟",
+            isPresented: Binding(get: { model.pendingPassageHide != nil },
+                                 set: { if !$0 { model.pendingPassageHide = nil } }),
+            titleVisibility: .visible
+        ) {
+            Button("نعم، أخفِ هذا المقطع", role: .destructive) { model.confirmHidePassage() }
+            Button("إلغاء", role: .cancel) { model.pendingPassageHide = nil }
+        } message: {
+            if let passage = model.pendingPassageHide {
+                Text("\(passage.bookTitle) — \(passage.locator)\nمعرف المقطع: \(passage.id)\n\(String(passage.text.prefix(300)))\nإخفاء محلي قابل للتراجع، لا تحريف للمصدر.")
             }
         }
     }
+}
+
+/// شريط أمر حاضر في كل شاشة، ليعرف «هذه الصفحة» من سجل الحالة.
+private struct CommandBar: View {
+    @ObservedObject var model: AppModel
+    @State private var command = ""
+    var body: some View {
+        HStack {
+            TextField("أمر: افتح البخاري، احذف هذه الصفحة…", text: $command)
+                .textFieldStyle(.roundedBorder)
+            Button("نفّذ") {
+                let text = command; command = ""
+                Task { await model.handle(text) }
+            }
+            .disabled(command.trimmingCharacters(in: .whitespaces).isEmpty)
+            Button(model.voice.isListening ? "انتهيت" : "تكلّم") {
+                Task {
+                    if model.voice.isListening { model.voice.stopListening() }
+                    else { await model.voice.startListening() }
+                }
+            }
+            if model.voice.isSpeaking {
+                Button("قاطع") { model.voice.stopSpeaking() }
+            }
+            if model.lastHidden != nil {
+                Button("تراجع") { model.undoHide() }
+            }
+        }
+        .font(.caption)
+        .padding(8)
+        .background(.bar)
+    }
+}
+
+private struct HomeView: View {
+    @ObservedObject var model: AppModel
+
+    var body: some View {
+        List {
+            Section("البيان") {
+                Text("عقل خاص في الكود: محلل عربي وTF-IDF وحالة تطبيق وأفعال منظمة، بلا نموذج خارجي أو أوزان. فهمه الحر أضيق من نموذج لغوي؛ قوته الكتب والتحقق والتحكم، وليس نموذج فتوى.")
+                Button("المحادثة والصوت") { Task { await model.perform(.openConversation) } }
+                Button("المكتبة") { Task { await model.perform(.openLibrary) } }
+            }
+            Section("الكتب المختارة") {
+                Text("التنزيل صريح أول مرة من OpenITI، ثم العمل دون اتصال. كل نص مرشح موسوم: نص رقمي مؤقت غير مدقق، ليس الطبعة المطبوعة المرشحة. العزو: OpenITI، الترخيص CC BY-NC-SA 4.0.")
+                    .font(.caption)
+                Button("نزّل كل المتاح قانوناً") {
+                    Task { await model.store.installAllAvailable() }
+                }
+                ForEach(Catalog.books) { book in
+                    Button {
+                        Task { await model.perform(.openCatalogBook(book.id)) }
+                    } label: {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(book.title).foregroundStyle(.primary)
+                            Text(state(book)).font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+            Section("حدود صريحة") {
+                Text(Catalog.quranBlocker).font(.caption)
+                Text("الصوت تناوب: تستمع، ثم تبحث، ثم تنطق. ليس مكالمة فورية، ولا مقاطعة صوتية متزامنة؛ زر الإيقاف يقطع النطق.")
+                    .font(.caption)
+                Text("التحكم داخل التطبيق فقط بأفعال معلنة، لا بنظام iPad.")
+                    .font(.caption)
+            }
+            if let message = model.store.message { Section { Text(message) } }
+        }
+        .navigationTitle("البيان")
+    }
+
+    private func state(_ book: CatalogBook) -> String {
+        if let reason = book.blockedReason { return reason }
+        if let status = model.store.status[book.id] { return status }
+        if let info = model.store.installed[book.id] {
+            return "مثبت محلياً: \(info.chunkCount) مقطعاً. نص رقمي مؤقت غير مدقق."
+        }
+        return "غير منزّل بعد."
+    }
+}
+
+private struct LibraryView: View {
+    @ObservedObject var model: AppModel
+
+    var body: some View {
+        List {
+            Section("الكتب المختارة — نصوص رقمية مؤقتة غير مدققة") {
+                ForEach(Catalog.books) { book in
+                    VStack(alignment: .leading, spacing: 6) {
+                        Button(book.title) { Task { await model.perform(.openCatalogBook(book.id)) } }
+                        Text(book.isBlocked ? book.author : "\(book.author) — OpenITI، CC BY-NC-SA 4.0، ليست الطبعة المطبوعة المرشحة.")
+                            .font(.caption).foregroundStyle(.secondary)
+                        if let reason = book.blockedReason {
+                            Text(reason).font(.caption).foregroundStyle(.red)
+                        } else if model.store.busy.contains(book.id) {
+                            ProgressView()
+                            Text(model.store.status[book.id] ?? "يعمل…").font(.caption)
+                        } else if model.store.installed[book.id] == nil {
+                            Button("نزّل وفهرس") { Task { await model.store.install(book) } }
+                            if let status = model.store.status[book.id] {
+                                Text(status).font(.caption).foregroundStyle(.red)
+                            }
+                        } else {
+                            Button("حذف / استبدال لاحقاً", role: .destructive) {
+                                model.pendingDelete = DeleteRequest(
+                                    id: "catalog-\(book.id)", title: book.title,
+                                    catalogID: book.id, legacyID: nil)
+                            }
+                        }
+                    }
+                }
+            }
+            legacySection("كتبك المعتمدة PDF", category: .trusted)
+            legacySection("خانة الكتب المعادية", category: .hostile)
+        }
+        .navigationTitle("المكتبة")
+    }
 
     @ViewBuilder
-    private func librarySection(_ title: String, category: BookCategory, button: String) -> some View {
+    private func legacySection(_ title: String, category: BookCategory) -> some View {
         Section(title) {
-            let books = store.books.filter { $0.effectiveCategory == category }
+            let books = model.store.books.filter { $0.effectiveCategory == category }
             if books.isEmpty { Text("لا كتب هنا بعد.") }
             ForEach(books) { book in
                 HStack {
-                    VStack(alignment: .leading) {
-                        Text(book.title)
-                        Text("\(book.passages.count) مقطعاً مفهرساً")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
+                    Button(book.title) { Task { await model.perform(.openLegacyBook(book.id)) } }
                     Spacer()
-                    Button("حذف", role: .destructive) { store.remove(book) }
+                    Button("حذف", role: .destructive) {
+                        model.pendingDelete = DeleteRequest(
+                            id: "legacy-\(book.id)", title: book.title,
+                            catalogID: nil, legacyID: book.id)
+                    }
                 }
             }
-            Button(button) {
-                importCategory = category
-                importing = true
+            Button(category == .trusted ? "إضافة كتاب معتمد PDF" : "إرفاق كتاب معادٍ PDF") {
+                Task { await model.perform(.requestImport(category)) }
             }
         }
+    }
+}
+
+private struct CatalogBookView: View {
+    @ObservedObject var model: AppModel
+    let bookID: String
+    @State private var chunks: [StoredChunk] = []
+    @State private var pageText = ""
+    @State private var note: String?
+
+    private var book: CatalogBook? { Catalog.books.first { $0.id == bookID } }
+
+    var body: some View {
+        List {
+            if let book {
+                Section {
+                    Text(book.author)
+                    if !book.isBlocked {
+                        Text("نص رقمي مؤقت غير مدقق من OpenITI، CC BY-NC-SA 4.0. ليس الطبعة المطبوعة المرشحة، وصفحاته صفحات المصدر الرقمي.")
+                            .font(.caption).foregroundStyle(.orange)
+                    }
+                    if let reason = book.blockedReason {
+                        Text(reason).foregroundStyle(.red)
+                    } else if model.store.installed[book.id] == nil {
+                        if model.store.busy.contains(book.id) { ProgressView() }
+                        Text(model.store.status[book.id] ?? "غير منزّل بعد.").font(.caption)
+                        Button("نزّل وفهرس الآن") { Task { await model.store.install(book) } }
+                            .disabled(model.store.busy.contains(book.id))
+                    } else {
+                        HStack {
+                            TextField("صفحة رقمية", text: $pageText)
+                                .keyboardType(.numberPad)
+                            Button("افتح") {
+                                Task {
+                                    guard let page = Int(pageText),
+                                          let chunk = await model.store.chunk(bookID: book.id, digitalPage: page)
+                                    else { note = "لم أجد هذه العلامة في المصدر."; return }
+                                    await model.perform(.openPassage(display(book, chunk)))
+                                }
+                            }
+                        }
+                        if let note { Text(note).font(.caption).foregroundStyle(.red) }
+                    }
+                }
+                ForEach(chunks.filter { !model.store.hiddenPassageIDs.contains($0.id) }, id: \.id) { chunk in
+                    Button {
+                        Task { await model.perform(.openPassage(display(book, chunk))) }
+                    } label: {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(chunk.heading.isEmpty ? chunk.locator : chunk.heading)
+                                .font(.caption.bold()).foregroundStyle(.secondary)
+                            Text(String(chunk.text.prefix(220))).foregroundStyle(.primary)
+                        }
+                    }
+                }
+                if model.store.installed[book.id] != nil {
+                    Button("حمّل مقاطع أخرى") {
+                        Task {
+                            chunks += await model.store.loadChunks(bookID: book.id, skip: chunks.count)
+                        }
+                    }
+                }
+            } else {
+                Text("كتاب غير معروف.")
+            }
+        }
+        .navigationTitle(book?.title ?? "كتاب")
+        .task(id: model.store.installed[bookID]?.chunkCount) {
+            if model.store.installed[bookID] != nil, chunks.isEmpty {
+                chunks = await model.store.loadChunks(bookID: bookID, skip: 0)
+                model.registerVisible(chunks.map { "passage:\($0.id)" })
+            }
+        }
+    }
+
+    private func display(_ book: CatalogBook, _ chunk: StoredChunk) -> DisplayPassage {
+        DisplayPassage(id: chunk.id, bookID: book.id, bookTitle: book.title,
+                       locator: chunk.locator, heading: chunk.heading, text: chunk.text,
+                       category: .trusted, provisional: true)
+    }
+}
+
+private struct LegacyBookView: View {
+    @ObservedObject var model: AppModel
+    let bookID: UUID
+
+    var body: some View {
+        List {
+            if let book = model.store.books.first(where: { $0.id == bookID }) {
+                ForEach(book.passages) { passage in
+                    Button {
+                        Task {
+                            await model.perform(.openPassage(DisplayPassage(
+                                id: passage.id.uuidString, bookID: book.id.uuidString,
+                                bookTitle: book.title, locator: "صفحة PDF \(passage.page)",
+                                heading: "", text: passage.text,
+                                category: book.effectiveCategory, provisional: false)))
+                        }
+                    } label: {
+                        VStack(alignment: .leading) {
+                            Text("صفحة PDF \(passage.page)").font(.caption.bold())
+                            Text(String(passage.text.prefix(220))).foregroundStyle(.primary)
+                        }
+                    }
+                }
+            } else { Text("الكتاب غير موجود.") }
+        }
+        .navigationTitle(model.store.books.first { $0.id == bookID }?.title ?? "كتاب")
+    }
+}
+
+private struct PassageView: View {
+    @ObservedObject var model: AppModel
+    let passage: DisplayPassage
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                Text("\(passage.bookTitle) — \(passage.locator)").font(.headline)
+                if !passage.heading.isEmpty { Text(passage.heading).font(.subheadline) }
+                if passage.provisional {
+                    Text("نص رقمي مؤقت غير مدقق، ليس الطبعة المطبوعة المرشحة. OpenITI، CC BY-NC-SA 4.0.")
+                        .font(.caption).foregroundStyle(.orange)
+                }
+                if passage.category == .hostile {
+                    Text("من خانة الكتب المعادية: لا يُعتمد دليلاً، للفحص والرد من المعتمدة فقط.")
+                        .font(.headline).foregroundStyle(.red)
+                }
+                Text(passage.text).textSelection(.enabled)
+                HStack {
+                    Button("استمع") { model.voice.speak(passage.text) }
+                    Button("أوقف الصوت") { model.voice.stopSpeaking() }
+                    Button("رجوع") { Task { await model.perform(.back) } }
+                    Button("احذف هذه الصفحة من نسختي", role: .destructive) {
+                        model.pendingPassageHide = passage
+                    }
+                }
+                .buttonStyle(.bordered)
+            }
+            .padding()
+        }
+        .navigationTitle("مقطع")
+    }
+}
+
+private struct ConversationView: View {
+    @ObservedObject var model: AppModel
+    @State private var input = ""
+
+    var body: some View {
+        VStack {
+            List(model.messages) { message in
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(message.isUser ? "أنت" : "البيان — عقل خاص استخراجي")
+                        .font(.caption.bold()).foregroundStyle(.secondary)
+                    Text(message.text)
+                    ForEach(message.passages) { passage in
+                        passageButton(passage)
+                    }
+                    if !message.hostilePassages.isEmpty {
+                        Text("تحذير: وُجدت نصوص في الخانة المعادية، لا تُعتمد دليلاً.")
+                            .font(.headline).foregroundStyle(.red)
+                        ForEach(message.hostilePassages) { passage in
+                            passageButton(passage)
+                        }
+                    }
+                }
+            }
+            if let status = model.store.searchStatus {
+                HStack { ProgressView(); Text(status).font(.caption) }.padding(.horizontal)
+            }
+            if model.voice.isListening {
+                Text(model.voice.transcript.isEmpty ? "أستمع…" : model.voice.transcript)
+                    .font(.caption).padding(.horizontal)
+            }
+            if let error = model.voice.errorMessage {
+                Text(error).font(.caption).foregroundStyle(.red).padding(.horizontal)
+            }
+            HStack {
+                TextField("سؤال من كتبك أو أمر داخل التطبيق", text: $input, axis: .vertical)
+                    .lineLimit(1...3)
+                    .textFieldStyle(.roundedBorder)
+                Button("أرسل") {
+                    let text = input; input = ""
+                    Task { await model.handle(text) }
+                }
+                .disabled(input.trimmingCharacters(in: .whitespaces).isEmpty || model.isAnswering)
+            }
+            .padding(.horizontal)
+            HStack {
+                Button(model.voice.isListening ? "أنهِ الكلام" : "تكلّم") {
+                    Task {
+                        if model.voice.isListening { model.voice.stopListening() }
+                        else { await model.voice.startListening() }
+                    }
+                }
+                Button("قاطع النطق") { model.voice.stopSpeaking() }
+                    .disabled(!model.voice.isSpeaking)
+            }
+            .buttonStyle(.borderedProminent)
+            .padding()
+            Text("تناوب لا مكالمة فورية: كلامك، ثم بحث، ثم نطق أول مقطع. قد يخطئ التعرف والنطق في الأسماء والأسانيد.")
+                .font(.caption2).foregroundStyle(.secondary).padding(.bottom, 8)
+        }
+        .navigationTitle("المحادثة")
+    }
+
+    private func passageButton(_ passage: DisplayPassage) -> some View {
+        Button {
+            Task { await model.perform(.openPassage(passage)) }
+        } label: {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("\(passage.bookTitle) — \(passage.locator)")
+                    .font(.caption.bold()).foregroundStyle(.secondary)
+                if passage.provisional {
+                    Text("نص رقمي مؤقت غير مدقق").font(.caption2).foregroundStyle(.orange)
+                }
+                Text(passage.text).foregroundStyle(.primary)
+            }
+        }
+        .buttonStyle(.plain)
     }
 }
