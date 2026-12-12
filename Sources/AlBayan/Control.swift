@@ -376,6 +376,26 @@ final class AppModel: ObservableObject {
             return
         }
 
+        // ادعاء منقول «فلان يقول كذا»: النسبة من الويب، والرد
+        // الديني من الكتب وحدها، بلا تشهير ولا دين من الويب.
+        if let claim = SheikhUniversal.parseClaim(
+            normalized: value, original: text) {
+            await answerClaim(claim, speakAnswer: speakAnswer)
+            return
+        }
+
+        // أدوات محلية: حساب وتحويل وتاريخ وتلخيص استخراجي.
+        if let tool = SheikhUniversal.localTool(
+            normalized: value, original: text) {
+            discussionTopic = nil
+            lastTopic = text
+            lastTopicReligious = false
+            memory.remember(topic: text, sources: [])
+            saveMemory()
+            await replyDialogue(tool, speakAnswer: speakAnswer)
+            return
+        }
+
         // جواب اختبار تكيفي معلق: يصحح بمطابقة كلمات النص وحده.
         if let quiz = pendingQuiz,
            !value.contains("افتح"), !value.contains("ارجع"),
@@ -582,7 +602,8 @@ final class AppModel: ObservableObject {
         }
         // سؤال عام واقعي (ما/كيف/متى/أين/شنو/ليش): الويب بمصادر.
         let questionWords = ["ما ", "ماذا", "كيف", "متى", "اين", "شنو",
-                             "ليش", "لماذا", "كم ", "هل "]
+                             "ليش", "لماذا", "كم ", "هل ", "منو", "وين",
+                             "شكد", "من ", "اشرح", "عرف"]
         if questionWords.contains(where: { value.hasPrefix($0) || value.contains(" " + $0) }) {
             await answerWeb(query, original: text, speakAnswer: speakAnswer)
             return
@@ -668,7 +689,7 @@ final class AppModel: ObservableObject {
                 speakAnswer: speakAnswer)
         case .capabilities:
             await replyDialogue(
-                "أقدر يا شيخ: أرد التحية وأتحاور وأتذكر آخر موضوع ومتابعاته، أبحث في كتبك وأعرض النص بمرجعه وأقول «لم أجده في مكتبتك» إن غاب، أعلّمك درساً وأختبرك من النص، أبحث في الويب وأقرأ أهم المصادر للوقائع والأشخاص والقوانين بلا ويكيبيديا، وأنفذ أوامر داخل التطبيق: افتح المكتبة، افتح البخاري، ارجع، أوقف الصوت. جرّب: «ناقشني في التوحيد» أو «ما حكم من لم يحكم بما أنزل الله» أو «من هو فلان».",
+                "أقدر يا شيخ: أرد التحية وأتحاور وأتذكر آخر موضوع ومتابعاته، أبحث في كتبك وأعرض النص بمرجعه وأقول «لم أجده في مكتبتك» إن غاب، أعلّمك درساً وأختبرك من النص، أبحث تلقائياً في الويب وأقرأ أهم المصادر لأي واقعة أو سياسة أو تاريخ أو شخص أو قانون بلا ويكيبيديا وأقارن مصادري، أفحص ادعاء «فلان يقول كذا عن الدين» فأفصل ثبوت نسبته من الويب عن الرد من كتبك وحدها، أحسب وأحوّل وحدات وألخص نصاً تلصقه استخراجياً، وأنفذ أوامر داخل التطبيق. أنا أقصى عقل خاص في الكود، لا نموذج لغوي مثلي تماماً، فلا أدّعي ذلك. جرّب: «سياسة العراق اليوم» أو «اشرح التضخم» أو «فلان يقول الصلاة مو واجبة».",
                 speakAnswer: speakAnswer)
         case .call:
             await replyDialogue("نعم يا شيخ، أنا أسمعك. تفضل، شنو عندك؟",
@@ -838,6 +859,9 @@ final class AppModel: ObservableObject {
                 ? "أما الحكم الديني فلم أجده في مكتبتك، ولن آخذه من الويب."
                 : "أما الحكم الديني فمن مقاطع كتبك المرفقة وحدها، لا من الويب.")
         }
+        let synthesis = SheikhUniversal.webSynthesis(
+            outcome.records, query: query)
+        if !synthesis.isEmpty { lines.append(synthesis) }
         memory.remember(topic: query,
                         sources: outcome.records.map {
                             "\($0.title) — \($0.urlString)" })
@@ -857,6 +881,84 @@ final class AppModel: ObservableObject {
                 }.joined(separator: " ومصدر آخر: ")
                 await voice.speakAndWait(spoken)
             }
+        }
+    }
+
+    /// محرك ادعاءات ودفاع: ثلاثة أشياء منفصلة لا تختلط —
+    /// 1) ثبوت النسبة لفلان من الويب بمصادر أو «لم تثبت»،
+    /// 2) نص الادعاء كما قاله المستخدم،
+    /// 3) الرد الديني من الكتب المضافة فقط باقتباسات حرفية
+    /// ومراجع وثقة، وإن غاب الدليل «لم أجده في مكتبتك».
+    /// لا اختراع ولا تشهير ولا تهديد ولا دين من الويب.
+    private func answerClaim(_ claim: SheikhClaim,
+                             speakAnswer: Bool) async {
+        lastTopic = claim.claim
+        lastTopicReligious = claim.religious
+        discussionTopic = nil
+        isAnswering = true
+        defer { isAnswering = false; activity = nil }
+        // النسبة: استعلام القائل وكلمات الادعاء وحده يذهب إلى Tavily.
+        var records: [ExternalRecord] = []
+        var failures: [String] = []
+        if claim.speaker != "غير مسمى" {
+            let query = claim.speaker + " " + claim.claim
+            let outcome = await searchExternal(query)
+            records = outcome.records
+            failures = outcome.failures
+        }
+        // الرد: الكتب وحدها إن كان الادعاء دينياً.
+        var passages: [DisplayPassage] = []
+        var confidence = ""
+        if claim.religious {
+            let found = await store.search(
+                claim.claim, category: .trusted,
+                onBook: { [weak self] title in
+                    self?.activity = .searchingBook(title)
+                })
+            activity = .verifying
+            let ranked = SheikhMind.selfCheck(
+                SheikhMind.rank(found, query: claim.claim, cap: 4).ranked)
+            passages = ranked.map { $0.passage }
+            confidence = ranked.first?.confidence ?? ""
+            lastResults = passages
+        }
+        var lines = ["يا شيخ، أفصل لك ثلاثة أشياء لا أخلطها:"]
+        lines.append("أولاً — ثبوت النسبة: "
+            + SheikhUniversal.attributionVerdict(
+                claim: claim, records: records))
+        if !failures.isEmpty {
+            lines.append("تعذّر في بحث النسبة: \(failures.joined(separator: "؛ ")).")
+        }
+        lines.append("ثانياً — الادعاء كما قلته أنت: «\(claim.claim)» منسوباً إلى «\(claim.speaker)».")
+        if claim.religious {
+            if passages.isEmpty {
+                lines.append("ثالثاً — الرد من كتبك: لم أجده في مكتبتك، فلن أخترع رداً دينياً من الويب ولا من عندي. جرّب كلمات أقرب للفظ الكتب في الادعاء.")
+            } else {
+                lines.append("ثالثاً — الرد من كتبك وحدها، ثقة أقوى مقطع \(confidence)، والنصوص المرفقة حرفية بمراجعها، وهي الحكم لا كلامي ولا كلام الويب:")
+                for passage in passages {
+                    lines.append("• \(passage.bookTitle) — \(passage.locator)")
+                }
+                lines.append("اقرأ لفظ النص وقارنه بالادعاء بنفسك يا شيخ؛ إن خالفه فالادعاء مردود بالنص، وإن لم يمسّه فلا أحمّل النص ما لم يقل. قل «هات الدليل» لأعيد أقواها أو «درس» أعلّمك منه.")
+            }
+        } else {
+            lines.append("ثالثاً — هذا ادعاء واقعي لا ديني، ففحصه من المصادر المرفقة بعناوينها وروابطها وتواريخها، لا من كتبك ولا من رأيي.")
+            let synthesis = SheikhUniversal.webSynthesis(
+                records, query: claim.claim)
+            if !synthesis.isEmpty { lines.append(synthesis) }
+        }
+        memory.remember(
+            topic: claim.claim,
+            sources: records.map { "\($0.title) — \($0.urlString)" }
+                + passages.map { "\($0.bookTitle) — \($0.locator)" })
+        saveMemory()
+        messages.append(ChatMessage(
+            isUser: false, text: lines.joined(separator: "\n"),
+            passages: passages, externalRecords: records))
+        memory.recordAssistant(lines.joined(separator: "\n"))
+        saveMemory()
+        if speakAnswer {
+            await voice.speakAndWait(
+                String(lines.joined(separator: " ").prefix(900)))
         }
     }
 

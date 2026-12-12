@@ -53,12 +53,45 @@ enum WebIntent {
                                   "قال الله", "قال الرسول", "عقيده", "توحيد", "شرك"]
     static let explicitTriggers = ["في الويب", "من الويب", "علي الانترنت", "في الانترنت",
                                    "خارج كتبي", "ابحث خارج", "في النت", "علي النت"]
+    /// أي سؤال واقعي/سياسي/تاريخي/جغرافي/علمي/اقتصادي/قانوني/
+    /// شخصية/خبر يذهب تلقائياً للبحث وقراءة الصفحات، حتى إن لم
+    /// يقل المستخدم «ابحث». الدين وحده محروس للكتب.
     static let factualTriggers = ["الحاكم الحالي", "رئيس", "ملك", "قانون", "دستور",
                                   "اخبار", "اليوم", "سعر", "عاصمه", "عدد سكان",
-                                  "انتخابات", "حكومه", "وزير", "برلمان", "محكمه"]
+                                  "انتخابات", "حكومه", "وزير", "برلمان", "محكمه",
+                                  "سياسه", "سياسي", "حزب", "معارضه", "دوله",
+                                  "تاريخ", "حدث", "حرب", "معركه", "ثوره",
+                                  "جغرافيا", "مدينه", "نهر", "جبل", "بحر",
+                                  "اقتصاد", "تضخم", "بطاله", "نفط", "عمله",
+                                  "دينار", "دولار", "بورصه", "تجاره",
+                                  "علم", "فيزياء", "كيمياء", "احياء", "فضاء",
+                                  "كوكب", "طقس", "مناخ", "زلزال", "مرض",
+                                  "صحه", "دواء", "تقنيه", "ذكاء اصطناعي",
+                                  "رياضه", "مباراه", "بطوله", "فريق",
+                                  "من حكم", "حكم بغداد", "حكم العراق",
+                                  "متى حدث", "اين تقع", "اين يقع",
+                                  "كم عدد", "كم يبلغ", "ما سبب",
+                                  "كيف يعمل", "كيف تعمل", "اشرح",
+                                  "ما معنى", "شنو يعني", "عرف لي",
+                                  "من اسس", "من اخترع", "من اكتشف",
+                                  "سكان", "مساحه", "حدود الدوله",
+                                  "امس", "البارحه", "الان في", "حاليا",
+                                  "اخر اخبار", "شنو صار", "ماذا حدث"]
 
     static func hasReligiousGuard(_ normalized: String) -> Bool {
         religiousGuards.contains { normalized.contains($0) }
+    }
+
+    /// «من حكم بغداد» واقعة تاريخية لا حكم شرعي؛ كلمة «حكم»
+    /// وحدها لا تحبس السؤال في الكتب إن كان عن حاكم ومكان.
+    static func isRulerQuestion(_ normalized: String) -> Bool {
+        let ruler = ["من حكم", "حكم بغداد", "حكم العراق", "حكم مصر",
+                     "حكم الشام", "حكم الدوله", "حكم البلاد"]
+            .contains { normalized.contains($0) }
+        let strongReligious = ["حلال", "حرام", "يجوز", "فتوي", "توحيد",
+                               "شرك", "عقيده"]
+            .contains { normalized.contains($0) }
+        return ruler && !strongReligious
     }
 
     /// يعيد استعلام الويب إن كان السؤال واقعياً أو صريح الويب، وإلا nil.
@@ -66,9 +99,15 @@ enum WebIntent {
         let value = LibraryStore.normalized(raw)
         let explicit = explicitTriggers.contains { value.contains($0) }
         let person = value.hasPrefix("هل تعرف") || value.contains("من هو") || value.contains("من هي")
+            || value.contains("منو هو") || value.contains("منو هي")
         let factual = factualTriggers.contains { value.contains($0) }
+            || isRulerQuestion(value)
         guard explicit || person || factual else { return nil }
-        if hasReligiousGuard(value), !explicit { return nil }
+        // شرح مفهوم ديني للكتب، وشرح مفهوم واقعي للويب بمصادر.
+        if value.contains("اشرح"), !explicit,
+           SheikhDialogue.isReligious(value) { return nil }
+        if hasReligiousGuard(value), !explicit,
+           !isRulerQuestion(value) { return nil }
         if person, !explicit,
            value.contains("الله") || value.contains("النبي") || value.contains("الرسول") {
             return nil
