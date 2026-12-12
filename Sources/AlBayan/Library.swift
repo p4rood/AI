@@ -103,8 +103,10 @@ final class LineReader {
                 defer { buffer.removeAll() }
                 return String(decoding: buffer, as: UTF8.self)
             }
-            let piece = handle.readData(ofLength: 64 * 1024)
-            if piece.isEmpty { finished = true } else { buffer.append(piece) }
+            // read(upToCount:) يرمي خطأ Swift قابلاً للالتقاط، بخلاف
+            // readData(ofLength:) الذي قد يرفع استثناء Objective-C يُنهي التطبيق.
+            let piece = (try? handle.read(upToCount: 64 * 1024)) ?? nil
+            if let piece, !piece.isEmpty { buffer.append(piece) } else { finished = true }
         }
     }
 
@@ -179,8 +181,8 @@ final class LibraryStore: ObservableObject {
         let temporary = directory.appendingPathComponent("chunks.tmp")
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            FileManager.default.createFile(atPath: temporary.path, contents: nil)
-            guard let output = try? FileHandle(forWritingTo: temporary) else {
+            try? FileManager.default.removeItem(at: temporary)
+            guard FileManager.default.createFile(atPath: temporary.path, contents: nil) else {
                 throw CocoaError(.fileWriteUnknown)
             }
             var totalChunks = 0
@@ -197,14 +199,15 @@ final class LibraryStore: ObservableObject {
                     totalBytes += size.int64Value
                 }
                 status[book.id] = "يفهرس \(file.label)… قد يطول في الكتب الضخمة."
+                // يُفتح مقبض الإخراج داخل المهمة المنفصلة نفسها، فلا يعبر
+                // FileHandle غير القابل للإرسال حدود التزامن.
                 let count = try await Task.detached(priority: .utility) {
                     try Self.parseMarkdown(source: downloaded, bookID: book.id,
-                                           fileIndex: index, output: output)
+                                           fileIndex: index, outputURL: temporary)
                 }.value
                 totalChunks += count
                 try? FileManager.default.removeItem(at: downloaded)
             }
-            try output.close()
             guard totalChunks > 0 else { throw CocoaError(.fileReadCorruptFile) }
             let destination = Self.chunksURL(book.id)
             try? FileManager.default.removeItem(at: destination)
@@ -350,7 +353,7 @@ final class LibraryStore: ObservableObject {
                     heading: "", text: passage.text, category: category, provisional: false)))
             }
         }
-        return Array(scored.sorted { $0.0 > $1.0 }.prefix(10).map(\.1))
+        return scored.sorted { $0.0 > $1.0 }.prefix(10).map { $0.1 }
     }
 
     /// TF-IDF داخل الكتاب: مسح متدفق واحد، مرشحون وتكرار وثائق، ثم ترتيب.
@@ -409,7 +412,8 @@ final class LibraryStore: ObservableObject {
     }
 
     nonisolated static func tokens(_ text: String) -> [String] {
-        let stop: Set<String> = ["ما", "ماذا", "كيف", "هل", "في", "من", "الي", "على", "عن",
+        // القائمة بصيغة ما بعد التطبيع: «على» تصبح «علي» و«إلى» تصبح «الي».
+        let stop: Set<String> = ["ما", "ماذا", "كيف", "هل", "في", "من", "الي", "علي", "عن",
                                  "درس", "اختبرني", "اختبار", "علمني", "ان", "هو", "هي", "لي", "اريد", "ابحث", "قول", "قال"]
         return Array(Set(normalized(text)
             .components(separatedBy: CharacterSet.alphanumerics.inverted)
@@ -418,11 +422,19 @@ final class LibraryStore: ObservableObject {
 
     // MARK: محلل OpenITI mARkdown
 
+    /// يلحق بمقاطع الملف الواحد إلى ملف الإخراج المؤقت؛ المقبض يُفتح
+    /// ويُغلق هنا داخل المهمة المنفصلة، والكتابة بالصيغة الرامية حتى
+    /// يتحول امتلاء القرص إلى خطأ معروض لا انهيار.
     nonisolated private static func parseMarkdown(
-        source: URL, bookID: String, fileIndex: Int, output: FileHandle
+        source: URL, bookID: String, fileIndex: Int, outputURL: URL
     ) throws -> Int {
         guard let reader = LineReader(source) else { throw CocoaError(.fileReadUnknown) }
         defer { reader.close() }
+        guard let output = try? FileHandle(forWritingTo: outputURL) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        defer { try? output.close() }
+        _ = try output.seekToEnd()
         let encoder = JSONEncoder()
         let pageRegex = try NSRegularExpression(pattern: #"PageV(\d+)P(\d+)"#)
         let milestoneRegex = try NSRegularExpression(pattern: #"\bms\d+\b|PageEndV\d+P\d+|@Q[BE]@"#)
@@ -443,8 +455,8 @@ final class LibraryStore: ObservableObject {
             let chunk = StoredChunk(
                 id: "\(bookID)-\(fileIndex)-\(count)", volume: chunkVolume, page: chunkPage,
                 heading: heading, text: text, search: normalized(heading + " " + text))
-            output.write(try encoder.encode(chunk))
-            output.write(Data([0x0A]))
+            try output.write(contentsOf: encoder.encode(chunk))
+            try output.write(contentsOf: Data([0x0A]))
         }
 
         while var line = reader.nextLine() {

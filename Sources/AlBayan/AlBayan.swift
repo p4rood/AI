@@ -13,6 +13,7 @@ public struct AlBayanView: View {
                     switch route {
                     case .library: LibraryView(model: model)
                     case .conversation: ConversationView(model: model)
+                    case .web: ExternalWebView(model: model)
                     case .catalogBook(let id): CatalogBookView(model: model, bookID: id)
                     case .legacyBook(let id): LegacyBookView(model: model, bookID: id)
                     case .passage(let passage): PassageView(model: model, passage: passage)
@@ -24,7 +25,7 @@ public struct AlBayanView: View {
         .fileImporter(isPresented: $model.importing, allowedContentTypes: [.pdf],
                       allowsMultipleSelection: true) { outcome in
             if case .success(let urls) = outcome {
-                Task {
+                Task { @MainActor in
                     for url in urls { await model.store.importPDF(url, category: model.importCategory) }
                 }
             }
@@ -61,13 +62,11 @@ private struct CommandBar: View {
     @ObservedObject var model: AppModel
     @State private var command = ""
     var body: some View {
-        HStack {
-            TextField("أمر: افتح البخاري، احذف هذه الصفحة…", text: $command)
-                .textFieldStyle(.roundedBorder)
-            Button("نفّذ") {
-                let text = command; command = ""
-                Task { await model.handle(text) }
-            }
+        VStack(alignment: .leading, spacing: 6) {
+            SheikhTextField(model: model, placeholder: "أمر: افتح البخاري، احذف هذه الصفحة…",
+                            text: $command, onSearchBooks: execute)
+            HStack {
+            Button("نفّذ") { execute() }
             .disabled(command.trimmingCharacters(in: .whitespaces).isEmpty)
             if model.voice.isLiveCall {
                 Text(model.voice.statusText).bold()
@@ -89,10 +88,16 @@ private struct CommandBar: View {
             if model.lastHidden != nil {
                 Button("تراجع") { model.undoHide() }
             }
+            }
         }
         .font(.caption)
         .padding(8)
         .background(.bar)
+    }
+
+    private func execute() {
+        let text = command; command = ""
+        Task { await model.handle(text) }
     }
 }
 
@@ -105,6 +110,7 @@ private struct HomeView: View {
                 Text("عقل خاص في الكود: محلل عربي وTF-IDF وحالة تطبيق وأفعال منظمة، بلا نموذج خارجي أو أوزان. فهمه الحر أضيق من نموذج لغوي؛ قوته الكتب والتحقق والتحكم، وليس نموذج فتوى.")
                 Button("المحادثة والصوت") { Task { await model.perform(.openConversation) } }
                 Button("المكتبة") { Task { await model.perform(.openLibrary) } }
+                Button("الويب للوقائع والأشخاص") { Task { await model.perform(.openWeb) } }
             }
             Section("الكتب المختارة") {
                 Text("التنزيل صريح أول مرة من OpenITI، ثم العمل دون اتصال. كل نص مرشح موسوم: نص رقمي مؤقت غير مدقق، ليس الطبعة المطبوعة المرشحة. العزو: OpenITI، الترخيص CC BY-NC-SA 4.0.")
@@ -126,6 +132,8 @@ private struct HomeView: View {
             Section("حدود صريحة") {
                 Text(Catalog.quranBlocker).font(.caption)
                 Text("المكالمة الحية بلا لمس بعد بدئها: استماع، فبحث في الكتب، فنطق، فعودة للاستماع. الميكروفون مغلق أثناء كلام الجهاز حتى لا يقاطع نفسه، فالمقاطعة حينها بزر.")
+                    .font(.caption)
+                Text("الويب معزول للوقائع والأشخاص والقوانين بمصادر وروابط وتاريخ، لا يدخل المكتبة ولا يُقتبس دليلاً؛ الدين والحلال والحرام من كتبك وحدها.")
                     .font(.caption)
                 Text("التحكم داخل التطبيق فقط بأفعال معلنة، لا بنظام iPad.")
                     .font(.caption)
@@ -231,9 +239,9 @@ private struct CatalogBookView: View {
                         Button("نزّل وفهرس الآن") { Task { await model.store.install(book) } }
                             .disabled(model.store.busy.contains(book.id))
                     } else {
-                        HStack {
-                            TextField("صفحة رقمية", text: $pageText)
-                                .keyboardType(.numberPad)
+                        VStack(alignment: .leading, spacing: 6) {
+                            SheikhTextField(model: model, placeholder: "صفحة رقمية",
+                                            text: $pageText, showsReligiousStrip: false)
                             Button("افتح") {
                                 Task {
                                     guard let page = Int(pageText),
@@ -361,6 +369,28 @@ private struct ConversationView: View {
                     ForEach(message.passages) { passage in
                         passageButton(passage)
                     }
+                    if !message.externalRecords.isEmpty {
+                        Text("مصادر خارجية — وقائع فقط، ليست دليلاً دينياً:")
+                            .font(.headline).foregroundStyle(.blue)
+                        ForEach(message.externalRecords) { record in
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(record.title).bold()
+                                if !record.snippet.isEmpty { Text(record.snippet).font(.caption) }
+                                Text("\(record.sourceLabel) — \(record.fetchedAt.formatted(date: .abbreviated, time: .shortened))")
+                                    .font(.caption2).foregroundStyle(.secondary)
+                                if let url = record.url {
+                                    HStack {
+                                        Button("اعرض في شاشة الويب") {
+                                            model.external.openBrowser(url)
+                                            Task { await model.perform(.openWeb) }
+                                        }
+                                        Link("افتح المصدر", destination: url)
+                                    }
+                                    .font(.caption)
+                                }
+                            }
+                        }
+                    }
                     if !message.hostilePassages.isEmpty {
                         Text("تحذير: وُجدت نصوص في الخانة المعادية، لا تُعتمد دليلاً.")
                             .font(.headline).foregroundStyle(.red)
@@ -386,15 +416,14 @@ private struct ConversationView: View {
             if let error = model.voice.errorMessage {
                 Text(error).font(.caption).foregroundStyle(.red).padding(.horizontal)
             }
-            HStack {
-                TextField("سؤال من كتبك أو أمر داخل التطبيق", text: $input, axis: .vertical)
-                    .lineLimit(1...3)
-                    .textFieldStyle(.roundedBorder)
-                Button("أرسل") {
-                    let text = input; input = ""
-                    Task { await model.handle(text) }
+            VStack(alignment: .leading, spacing: 6) {
+                SheikhTextField(model: model, placeholder: "سؤال من كتبك أو أمر داخل التطبيق",
+                                text: $input, vertical: true, onSearchBooks: send)
+                HStack {
+                    Spacer()
+                    Button("أرسل") { send() }
+                        .disabled(input.trimmingCharacters(in: .whitespaces).isEmpty || model.isAnswering)
                 }
-                .disabled(input.trimmingCharacters(in: .whitespaces).isEmpty || model.isAnswering)
             }
             .padding(.horizontal)
             HStack {
@@ -419,6 +448,11 @@ private struct ConversationView: View {
         .navigationTitle("المحادثة")
     }
 
+    private func send() {
+        let text = input; input = ""
+        Task { await model.handle(text) }
+    }
+
     private func passageButton(_ passage: DisplayPassage) -> some View {
         Button {
             Task { await model.perform(.openPassage(passage)) }
@@ -433,5 +467,94 @@ private struct ConversationView: View {
             }
         }
         .buttonStyle(.plain)
+    }
+}
+
+
+/// حقل كتابة بكيبورد CivilBoard المكتمل كما هو (Keyboard.swift)، حوله شريط
+/// «البيان»: زر إملاء صوتي كبير ورموز دينية وبحث الكتب، دون إعادة ترتيب
+/// مفاتيحه. الكتابة في النص المربوط فقط، وشريط التنسيق والجدول مخفيان لأن
+/// مواضع الكتابة هنا نص عادي لا صفحة منسقة. الإملاء داخل الجهاز فقط،
+/// ويتوقف أثناء المكالمة الحية أو استماع شيخ أو نطقه.
+struct SheikhTextField: View {
+    @ObservedObject var model: AppModel
+    let placeholder: String
+    @Binding var text: String
+    var vertical = false
+    var showsReligiousStrip = true
+    var onSearchBooks: (() -> Void)? = nil
+
+    @State private var keyboardShown = false
+    @FocusState private var systemFocused: Bool
+
+    private var dictationEnabled: Bool {
+        !model.voice.isLiveCall && model.voice.state == .idle && !model.voice.isSpeaking
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                if vertical {
+                    TextField(placeholder, text: $text, axis: .vertical)
+                        .lineLimit(1...3)
+                        .textFieldStyle(.roundedBorder)
+                        .focused($systemFocused)
+                } else {
+                    TextField(placeholder, text: $text)
+                        .textFieldStyle(.roundedBorder)
+                        .focused($systemFocused)
+                }
+                Button {
+                    keyboardShown.toggle()
+                    if keyboardShown { systemFocused = false }
+                } label: {
+                    Image(systemName: keyboardShown ? "keyboard.chevron.compact.down" : "keyboard")
+                        .font(.title3)
+                }
+                .accessibilityLabel(keyboardShown ? "أخفِ كيبورد شيخ" : "أظهر كيبورد شيخ")
+            }
+            if keyboardShown {
+                if showsReligiousStrip { religiousStrip }
+                GlobalKeyboardView(text: $text, title: placeholder, usesBindingOnly: true,
+                                   showsFormatBar: false, dictationEnabled: dictationEnabled) {
+                    keyboardShown = false
+                }
+                Text("كيبورد CivilBoard كما هو: عربي وإنجليزي وإملاء داخل الجهاز. شريط التنسيق والجدول مخفيان هنا لأن هذا نص عادي لا صفحة منسقة، فلا أدّعي عملهما. الرموز تُدرج في آخر النص.")
+                    .font(.caption2).foregroundStyle(.secondary)
+            }
+        }
+        .onChange(of: systemFocused) { _, focused in
+            if focused { keyboardShown = false }
+        }
+    }
+
+    private var religiousStrip: some View {
+        HStack(spacing: 8) {
+            Button {
+                NotificationCenter.default.post(name: .alBayanToggleDictation, object: placeholder)
+            } label: {
+                Label(dictationEnabled ? "إملاء صوتي" : "الإملاء متوقف أثناء المكالمة",
+                      systemImage: "mic.fill")
+                    .font(.headline)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(!dictationEnabled)
+            ForEach(["﴿", "﴾", "ﷺ", "رضي الله عنه"], id: \.self) { symbol in
+                Button(symbol) {
+                    text += symbol == "رضي الله عنه" ? " رضي الله عنه " : symbol
+                }
+                .buttonStyle(.bordered)
+            }
+            if let onSearchBooks {
+                Button { onSearchBooks() } label: {
+                    Label("ابحث في الكتب", systemImage: "books.vertical")
+                }
+                .buttonStyle(.bordered)
+                .disabled(text.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
+            Spacer(minLength: 0)
+        }
     }
 }

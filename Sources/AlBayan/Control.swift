@@ -4,6 +4,7 @@ import Foundation
 enum Route: Hashable {
     case library
     case conversation
+    case web
     case catalogBook(String)
     case legacyBook(UUID)
     case passage(DisplayPassage)
@@ -15,6 +16,7 @@ enum AppAction {
     case home
     case openLibrary
     case openConversation
+    case openWeb
     case openCatalogBook(String)
     case openLegacyBook(UUID)
     case openPassage(DisplayPassage)
@@ -39,12 +41,14 @@ struct ChatMessage: Identifiable {
     let text: String
     var passages: [DisplayPassage] = []
     var hostilePassages: [DisplayPassage] = []
+    var externalRecords: [ExternalRecord] = []
 }
 
 @MainActor
 final class AppModel: ObservableObject {
     let store = LibraryStore()
     let voice = VoiceController()
+    let external = ExternalStore()
     @Published var path: [Route] = []
     @Published var messages: [ChatMessage] = []
     @Published var importing = false
@@ -75,6 +79,7 @@ final class AppModel: ObservableObject {
         case nil: return "screen:home"
         case .library?: return "screen:library"
         case .conversation?: return "screen:conversation"
+        case .web?: return "screen:web"
         case .catalogBook(let id)?: return "screen:book:\(id)"
         case .legacyBook(let id)?: return "screen:book:\(id.uuidString)"
         case .passage(let passage)?: return "screen:passage:\(passage.id)"
@@ -85,6 +90,7 @@ final class AppModel: ObservableObject {
             ActionElement(id: "action:home", label: "الرئيسية"),
             ActionElement(id: "action:library", label: "المكتبة"),
             ActionElement(id: "action:conversation", label: "المحادثة"),
+            ActionElement(id: "action:web", label: "الويب للوقائع"),
             ActionElement(id: "action:back", label: "رجوع"),
             ActionElement(id: "action:stop-speaking", label: "أوقف الصوت"),
             ActionElement(id: "action:import-trusted", label: "إضافة PDF معتمد"),
@@ -127,11 +133,13 @@ final class AppModel: ObservableObject {
             .store(in: &cancellables)
         voice.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
+        external.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
         voice.onTranscript = { [weak self] text in
             await self?.handle(text, speakAnswer: true)
         }
         messages = [ChatMessage(isUser: false, text:
-            "حياك الله يا شيخ. أنا شيخ، عقل خاص في الكود: محلل عربي وبحث TF-IDF وحالة تطبيق، لا نموذج خارجي ولا أوزان. فهمي الحر أضيق من نموذج لغوي، ولست نموذج فتوى. أبحث في الكتب المثبتة فقط وأعرض مقاطعها بمراجعها، وأنفذ أوامر داخل التطبيق مثل: افتح المكتبة، افتح البخاري، افتح مسلم صفحة 10، ارجع، أوقف الصوت.")]
+            "حياك الله يا شيخ. أنا شيخ، عقل خاص في الكود: محلل عربي وبحث TF-IDF وحالة تطبيق، لا نموذج خارجي ولا أوزان. فهمي الحر أضيق من نموذج لغوي، ولست نموذج فتوى. أبحث في الكتب المثبتة فقط للدين وأعرض مقاطعها بمراجعها، وأبحث في الويب المعزول للوقائع والأشخاص والقوانين بمصادر ظاهرة دون أن يكون دليلاً دينياً، وأنفذ أوامر داخل التطبيق مثل: افتح المكتبة، افتح البخاري، افتح مسلم صفحة 10، ارجع، أوقف الصوت.")]
     }
 
     func perform(_ action: AppAction) async {
@@ -139,6 +147,7 @@ final class AppModel: ObservableObject {
         case .home: path = []
         case .openLibrary: if path.last != .library { path.append(.library) }
         case .openConversation: if path.last != .conversation { path.append(.conversation) }
+        case .openWeb: if path.last != .web { path.append(.web) }
         case .openCatalogBook(let id): path.append(.catalogBook(id))
         case .openLegacyBook(let id): path.append(.legacyBook(id))
         case .openPassage(let passage): path.append(.passage(passage))
@@ -201,6 +210,13 @@ final class AppModel: ObservableObject {
         if value.contains("افتح المحادثه") || value.contains("كلمني") {
             await perform(.openConversation); return
         }
+        if value.contains("افتح الويب") || value == "الويب" {
+            await perform(.openWeb); return
+        }
+        if let webQuery = WebIntent.query(for: text), !webQuery.isEmpty {
+            await answerWeb(webQuery, original: text, speakAnswer: speakAnswer)
+            return
+        }
         if value.contains("اضف") && (value.contains("pdf") || value.contains("كتاب")) {
             await perform(.requestImport(value.contains("معاد") ? .hostile : .trusted)); return
         }
@@ -247,6 +263,48 @@ final class AppModel: ObservableObject {
 
     private func note(_ text: String) {
         messages.append(ChatMessage(isUser: false, text: text))
+    }
+
+    /// ويب معزول للوقائع: مصادره ظاهرة ولا تصير دليلاً دينياً أبداً.
+    /// إن حمل السؤال حكماً دينياً بُحث في الكتب أيضاً وبقي الحكم منها.
+    private func answerWeb(_ query: String, original: String, speakAnswer: Bool) async {
+        isAnswering = true
+        defer { isAnswering = false }
+        let outcome = await external.search(query)
+        var passages: [DisplayPassage] = []
+        let religious = WebIntent.hasReligiousGuard(LibraryStore.normalized(original))
+        if religious {
+            passages = await store.search(original, category: .trusted)
+            lastResults = passages
+        }
+        var lines = ["يا شيخ، بحثت فعلاً في: \(outcome.searched.joined(separator: "، "))."]
+        if !outcome.failures.isEmpty {
+            lines.append("تعذّر: \(outcome.failures.joined(separator: "؛ ")).")
+        }
+        if outcome.records.isEmpty {
+            lines.append("لم أجد نتيجة كافية، وهذا لا يعني عدم الوجود، ولن أخترع جواباً. الاستعلام وحده ذهب إلى Tavily، لا كتبك ولا محادثتك.")
+        } else {
+            lines.append("هذه وقائع قرأتها من مصادر خارجية منسوبة إليها بعناوينها وروابطها وتاريخها، ليست دليلاً دينياً ولا تدخل مكتبتك. الاستعلام وحده ذهب إلى Tavily. عن الأشخاص لا مدح ولا ذم من عندي؛ فرّق في المصدر بين كلام الشخص نفسه وكلام غيره عنه، وانتبه للتعارض وعدم التحقق.")
+        }
+        if religious {
+            lines.append(passages.isEmpty
+                ? "أما الحكم الديني فلم أجده في مكتبتك، ولن آخذه من الويب."
+                : "أما الحكم الديني فمن مقاطع كتبك المرفقة وحدها، لا من الويب.")
+        }
+        messages.append(ChatMessage(isUser: false, text: lines.joined(separator: "\n"),
+                                    passages: passages,
+                                    externalRecords: outcome.records))
+        if speakAnswer {
+            if outcome.records.isEmpty {
+                await voice.speakAndWait("يا شيخ، بحثت في الويب ولم أجد نتيجة كافية، ولن أخترع جواباً.")
+            } else {
+                // ينطق أهم مصدرين بعنوانيهما؛ بقية المصادر وروابطها في المحادثة.
+                let spoken = outcome.records.prefix(2).map {
+                    "من مصدر: \($0.title). \(String($0.snippet.prefix(450)))"
+                }.joined(separator: " ومصدر آخر: ")
+                await voice.speakAndWait(spoken)
+            }
+        }
     }
 
     private func answer(_ query: String, speakAnswer: Bool) async {
