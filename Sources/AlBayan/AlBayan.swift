@@ -57,19 +57,49 @@ public struct AlBayanView: View {
     }
 }
 
+/// مؤشر تفاعل متحرك بحالة حقيقية جارية فقط؛ يختفي عند الخمول أو
+/// الانتهاء أو الخطأ، فلا يدّعي تفكيراً أو بحثاً لا يحدث.
+struct SheikhActivityView: View {
+    @ObservedObject var model: AppModel
+    @State private var pulsing = false
+
+    var body: some View {
+        if let activity = model.displayActivity {
+            HStack(spacing: 8) {
+                ProgressView()
+                Image(systemName: activity.symbol)
+                Text(activity.label).bold()
+                Circle()
+                    .fill(Color.accentColor)
+                    .frame(width: 8, height: 8)
+                    .scaleEffect(pulsing ? 1.5 : 0.7)
+                    .opacity(pulsing ? 1 : 0.4)
+            }
+            .font(.caption)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(Color.accentColor.opacity(0.12), in: Capsule())
+            .animation(.easeInOut(duration: 0.6).repeatForever(autoreverses: true),
+                       value: pulsing)
+            .onAppear { pulsing = true }
+            .accessibilityLabel(activity.label)
+        }
+    }
+}
+
 /// شريط أمر حاضر في كل شاشة، ليعرف «هذه الصفحة» من سجل الحالة.
 private struct CommandBar: View {
     @ObservedObject var model: AppModel
     @State private var command = ""
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
+            SheikhActivityView(model: model)
             SheikhTextField(model: model, placeholder: "أمر: افتح البخاري، احذف هذه الصفحة…",
                             text: $command, onSearchBooks: execute)
             HStack {
             Button("نفّذ") { execute() }
             .disabled(command.trimmingCharacters(in: .whitespaces).isEmpty)
             if model.voice.isLiveCall {
-                Text(model.voice.statusText).bold()
                 if model.voice.isSpeaking {
                     Button("قاطع") { model.voice.stopSpeaking() }
                 }
@@ -400,18 +430,13 @@ private struct ConversationView: View {
                     }
                 }
             }
-            if let status = model.store.searchStatus {
-                HStack { ProgressView(); Text(status).font(.caption) }.padding(.horizontal)
-            }
-            if model.voice.isLiveCall || model.voice.state != .idle {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(model.voice.statusText).font(.headline)
-                    if model.voice.isListening, !model.voice.transcript.isEmpty {
-                        Text(model.voice.transcript).font(.caption)
-                    }
-                }
+            SheikhActivityView(model: model)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal)
+            if model.voice.isListening, !model.voice.transcript.isEmpty {
+                Text(model.voice.transcript).font(.caption)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal)
             }
             if let error = model.voice.errorMessage {
                 Text(error).font(.caption).foregroundStyle(.red).padding(.horizontal)

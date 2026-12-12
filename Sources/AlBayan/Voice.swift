@@ -31,7 +31,7 @@ final class VoiceController: NSObject, ObservableObject, AVSpeechSynthesizerDele
         switch state {
         case .idle: return isLiveCall ? "أجهّز المكالمة…" : "الصوت متوقف"
         case .listening: return "أستمع إليك يا شيخ…"
-        case .thinking: return "أبحث في كتبك…"
+        case .thinking: return "أفكر وأعمل على طلبك…"
         case .speaking: return "أتكلم…"
         }
     }

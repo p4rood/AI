@@ -35,6 +35,48 @@ struct DeleteRequest: Identifiable {
     let legacyID: UUID?
 }
 
+/// حالة عمل حقيقية يراها المستخدم أثناء حدوثها فقط، لا تمثيل:
+/// تُضبط عند بدء المرحلة الفعلية وتُمسح عند انتهائها أو خطئها،
+/// والاستماع والنطق يأتيان من حالة الصوت نفسها.
+enum SheikhActivity: Equatable {
+    case preparingCall
+    case listening
+    case thinking
+    case searchingBook(String)
+    case searchingWeb
+    case readingSources
+    case verifying
+    case executing(String)
+    case speaking
+
+    var label: String {
+        switch self {
+        case .preparingCall: return "أجهّز المكالمة…"
+        case .listening: return "أستمع إليك يا شيخ…"
+        case .thinking: return "أفكر في قصدك…"
+        case .searchingBook(let title): return "أبحث في \(title)…"
+        case .searchingWeb: return "أبحث في الويب…"
+        case .readingSources: return "أقرأ المصادر…"
+        case .verifying: return "أتحقق من الدليل ومراجعه…"
+        case .executing(let what): return what
+        case .speaking: return "أتكلم…"
+        }
+    }
+    var symbol: String {
+        switch self {
+        case .preparingCall: return "phone"
+        case .listening: return "ear"
+        case .thinking: return "lightbulb"
+        case .searchingBook: return "book"
+        case .searchingWeb: return "globe"
+        case .readingSources: return "doc.text"
+        case .verifying: return "checkmark.shield"
+        case .executing: return "bolt"
+        case .speaking: return "speaker.wave.2"
+        }
+    }
+}
+
 struct ChatMessage: Identifiable {
     let id = UUID()
     let isUser: Bool
@@ -55,6 +97,17 @@ final class AppModel: ObservableObject {
     @Published var importCategory = BookCategory.trusted
     @Published var pendingDelete: DeleteRequest?
     @Published var isAnswering = false
+    @Published private(set) var activity: SheikhActivity?
+
+    /// ما يُعرض فعلاً: الاستماع والنطق من الصوت نفسه أولاً، ثم مرحلة
+    /// العمل الجارية، ولا شيء عند الخمول.
+    var displayActivity: SheikhActivity? {
+        if voice.isListening { return .listening }
+        if voice.isSpeaking { return .speaking }
+        if let activity { return activity }
+        if voice.isLiveCall { return .preparingCall }
+        return nil
+    }
     @Published var pendingPassageHide: DisplayPassage?
     @Published var lastHidden: DisplayPassage?
     @Published private(set) var lastResults: [DisplayPassage] = []
@@ -143,6 +196,27 @@ final class AppModel: ObservableObject {
     }
 
     func perform(_ action: AppAction) async {
+        // مؤشر التنفيذ للفعل المعلن نفسه؛ البحث والنطق لهما مراحلهما.
+        switch action {
+        case .home: activity = .executing("أنفذ: أفتح الرئيسية…")
+        case .openLibrary: activity = .executing("أنفذ: أفتح المكتبة…")
+        case .openConversation: activity = .executing("أنفذ: أفتح المحادثة…")
+        case .openWeb: activity = .executing("أنفذ: أفتح الويب للوقائع…")
+        case .openCatalogBook(_), .openLegacyBook(_):
+            activity = .executing("أنفذ: أفتح الكتاب…")
+        case .openPassage: activity = .executing("أنفذ: أفتح المقطع…")
+        case .back: activity = .executing("أنفذ: أرجع…")
+        case .search(_, _), .speak(_): break
+        case .stopSpeaking: activity = .executing("أنفذ: أوقف النطق…")
+        case .requestImport: activity = .executing("أنفذ: أجهّز إضافة PDF…")
+        case .requestDelete: activity = .executing("أنفذ: أجهّز تأكيد الحذف…")
+        }
+        defer {
+            switch action {
+            case .search(_, _): break // answer تمسح مرحلتها بنفسها
+            default: activity = nil
+            }
+        }
         switch action {
         case .home: path = []
         case .openLibrary: if path.last != .library { path.append(.library) }
@@ -184,10 +258,15 @@ final class AppModel: ObservableObject {
     func handle(_ raw: String, speakAnswer: Bool = false) async {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
+        activity = .thinking
+        defer { activity = nil }
         messages.append(ChatMessage(isUser: true, text: text))
         let value = LibraryStore.normalized(text)
 
-        if value.contains("تراجع") { undoHide(); return }
+        if value.contains("تراجع") {
+            activity = .executing("أنفذ: أتراجع عن الإخفاء…")
+            undoHide(); return
+        }
         if value.contains("احذف") && (value.contains("هذه الصفحه") || value.contains("الصفحه") ||
                                       value.contains("هذا المقطع") || value.contains("احذفها") || value.contains("غير جيده")) {
             if let passage = currentPassage {
@@ -239,6 +318,7 @@ final class AppModel: ObservableObject {
             if value.contains("افتح") || value.contains("اعرض") {
                 if value.contains("صفحه"), let page = Self.firstNumber(in: text),
                    store.installed[book.id] != nil {
+                    activity = .searchingBook(book.title)
                     if let chunk = await store.chunk(bookID: book.id, digitalPage: page) {
                         await perform(.openPassage(DisplayPassage(
                             id: chunk.id, bookID: book.id, bookTitle: book.title,
@@ -265,18 +345,31 @@ final class AppModel: ObservableObject {
         messages.append(ChatMessage(isUser: false, text: text))
     }
 
+    /// بحث ويب بمراحل ظاهرة صادقة: بحث ثم قراءة مصادر، ثم يختفي المؤشر.
+    func searchExternal(_ query: String) async -> WebSearchOutcome {
+        activity = .searchingWeb
+        defer { activity = nil }
+        return await external.search(query, onPhase: { [weak self] phase in
+            self?.activity = phase == .reading ? .readingSources : .searchingWeb
+        })
+    }
+
     /// ويب معزول للوقائع: مصادره ظاهرة ولا تصير دليلاً دينياً أبداً.
     /// إن حمل السؤال حكماً دينياً بُحث في الكتب أيضاً وبقي الحكم منها.
     private func answerWeb(_ query: String, original: String, speakAnswer: Bool) async {
         isAnswering = true
-        defer { isAnswering = false }
-        let outcome = await external.search(query)
+        defer { isAnswering = false; activity = nil }
+        let outcome = await searchExternal(query)
         var passages: [DisplayPassage] = []
         let religious = WebIntent.hasReligiousGuard(LibraryStore.normalized(original))
         if religious {
-            passages = await store.search(original, category: .trusted)
+            passages = await store.search(original, category: .trusted,
+                                          onBook: { [weak self] title in
+                                              self?.activity = .searchingBook(title)
+                                          })
             lastResults = passages
         }
+        activity = .verifying
         var lines = ["يا شيخ، بحثت فعلاً في: \(outcome.searched.joined(separator: "، "))."]
         if !outcome.failures.isEmpty {
             lines.append("تعذّر: \(outcome.failures.joined(separator: "؛ ")).")
@@ -309,10 +402,16 @@ final class AppModel: ObservableObject {
 
     private func answer(_ query: String, speakAnswer: Bool) async {
         isAnswering = true
-        defer { isAnswering = false }
-        let trusted = await store.search(query, category: .trusted)
+        defer { isAnswering = false; activity = nil }
+        activity = .thinking
+        let trusted = await store.search(query, category: .trusted,
+                                         onBook: { [weak self] title in
+                                             self?.activity = .searchingBook(title)
+                                         })
         lastResults = trusted
+        activity = .executing("أفحص خانة الكتب المعادية للتحذير…")
         let hostile = await store.search(query, category: .hostile)
+        activity = .verifying
         if trusted.isEmpty {
             messages.append(ChatMessage(
                 isUser: false,

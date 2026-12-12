@@ -33,6 +33,12 @@ struct ExternalRecord: Codable, Identifiable, Hashable {
     var url: URL? { URL(string: urlString) }
 }
 
+/// مرحلتا عمل الويب الفعليتان، لعرضهما بصدق أثناء حدوثهما.
+enum ExternalPhase: Equatable {
+    case searching
+    case reading
+}
+
 struct WebSearchOutcome {
     var records: [ExternalRecord] = []
     var searched: [String] = []
@@ -134,7 +140,8 @@ final class ExternalStore: ObservableObject {
 
     /// التطبيق نفسه يبحث ويقرأ: Tavily Search ثم Extract لأهم الصفحات،
     /// وترتيب المقاطع ذات الصلة عندنا. لا جواب مولّد من Tavily.
-    func search(_ query: String) async -> WebSearchOutcome {
+    func search(_ query: String,
+                onPhase: (@MainActor (ExternalPhase) -> Void)? = nil) async -> WebSearchOutcome {
         isSearching = true
         defer { isSearching = false }
         var outcome = WebSearchOutcome()
@@ -144,6 +151,7 @@ final class ExternalStore: ObservableObject {
             return outcome
         }
 
+        onPhase?(.searching)
         outcome.searched.append("Tavily بحثاً (بلا مفتاح)")
         let hits: [TavilyHit]
         do {
@@ -165,6 +173,7 @@ final class ExternalStore: ObservableObject {
 
         var extractedText: [String: String] = [:]
         if !ranked.isEmpty {
+            onPhase?(.reading)
             outcome.searched.append("Tavily قراءةً لأهم \(min(4, ranked.count)) صفحات")
             do {
                 extractedText = try await tavilyExtract(
@@ -447,10 +456,10 @@ struct ExternalWebView: View {
                                 text: $query, vertical: true, onSearchBooks: searchBooks)
                 Button("ابحث واقرأ بنفسك يا شيخ") {
                     let text = query
-                    Task { _ = await external.search(text) }
+                    Task { _ = await model.searchExternal(text) }
                 }
                 .disabled(query.trimmingCharacters(in: .whitespaces).isEmpty || external.isSearching)
-                if external.isSearching { ProgressView() }
+                SheikhActivityView(model: model)
                 if let status = external.status { Text(status).font(.caption) }
             }
             if !external.lastRecords.isEmpty {

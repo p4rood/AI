@@ -325,7 +325,10 @@ final class LibraryStore: ObservableObject {
 
     // MARK: بحث استخراجي
 
-    func search(_ query: String, category: BookCategory) async -> [DisplayPassage] {
+    /// onBook يُستدعى قبل مسح كل كتاب فعلاً، ليعرض المؤشر اسم الكتاب
+    /// الجاري بحثه لا مرحلة مخترعة.
+    func search(_ query: String, category: BookCategory,
+                onBook: (@MainActor (String) -> Void)? = nil) async -> [DisplayPassage] {
         let tokens = Self.tokens(query)
         guard !tokens.isEmpty else { return [] }
         let groups = PrivateBrain.queryGroups(tokens)
@@ -335,6 +338,7 @@ final class LibraryStore: ObservableObject {
         if category == .trusted {
             for book in Catalog.books where installed[book.id] != nil {
                 searchStatus = "يبحث في \(book.title)…"
+                onBook?(book.title)
                 let found = await Task.detached(priority: .userInitiated) {
                     Self.searchChunks(bookID: book.id, title: book.title, groups: groups, hidden: hidden)
                 }.value
@@ -344,6 +348,7 @@ final class LibraryStore: ObservableObject {
         searchStatus = nil
 
         for book in books where book.effectiveCategory == category {
+            onBook?(book.title)
             for passage in book.passages where !hiddenPassageIDs.contains(passage.id.uuidString) {
                 let score = Self.score(Self.normalized(passage.text), groups: groups)
                 guard score > 0 else { continue }
