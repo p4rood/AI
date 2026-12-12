@@ -303,7 +303,9 @@ final class VoiceController: NSObject, ObservableObject, AVSpeechSynthesizerDele
             try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .spokenAudio)
             try? AVAudioSession.sharedInstance().setActive(true)
         }
-        let utterance = AVSpeechUtterance(string: clean)
+        // طبقة نطق منفصلة: المعروض يبقى حرفياً في spokenText،
+        // والمشكول والموسع يذهب إلى الصوت وحده.
+        let utterance = AVSpeechUtterance(string: SheikhPronunciation.prepare(clean))
         utterance.voice = AVSpeechSynthesisVoice.speechVoices()
             .filter { $0.language.hasPrefix("ar") }
             .max { $0.quality.rawValue < $1.quality.rawValue }
@@ -355,5 +357,179 @@ final class VoiceController: NSObject, ObservableObject, AVSpeechSynthesizerDele
                 self.finishSpeech()
             }
         }
+    }
+}
+
+/// قاموس نطق وحروف لصوت آبل: يحوّل نسخة للنطق فقط، ولا يمس النص
+/// المعروض حرفياً ولا اقتباسات الكتب. صوت الجهاز ليس قارئاً؛ التشكيل
+/// هنا يقلل أخطاء الأسماء والرموز والأرقام ولا يجعل النطق تلاوة معتمدة.
+enum SheikhPronunciation {
+    static func prepare(_ raw: String) -> String {
+        var text = raw
+        // رموز مركبة لا ينطقها الصوت كما ينبغي.
+        let symbols: [(String, String)] = [
+            ("﷽", "بِسْمِ اللهِ الرَّحْمٰنِ الرَّحِيمِ"),
+            ("ﷺ", "صَلَّى اللهُ عَلَيْهِ وَسَلَّمَ"),
+            ("ﷻ", "جَلَّ جَلَالُهُ"),
+            ("ﷲ", "الله"),
+            ("﴿", "، "), ("﴾", "، "),
+            ("۞", "، "), ("۩", "، "), ("۝", "، "),
+            ("ـ", ""), // تطويل
+            ("چ", "ج"), ("گ", "ك"), ("پ", "ب"), ("ڤ", "ف"),
+            ("ۀ", "ه"), ("ؤ", "ؤ"),
+        ]
+        for (from, to) in symbols {
+            text = text.replacingOccurrences(of: from, with: to)
+        }
+        // روابط وعلامات تنسيق لا تُنطق.
+        text = replace(text, pattern: #"https?://\S+"#, with: "رابط المصدر")
+        text = replace(text, pattern: #"\[([^\]]+)\]\([^)]*\)"#, with: "$1")
+        text = replace(text, pattern: #"[#*`_>]"#, with: " ")
+        // اختصارات مواضع الكتب والتواريخ قبل توسيع الأرقام.
+        text = replace(text, pattern: #"(?<![\p{L}])ص\s*[:.]?\s*(\d)"#, with: "صفحة $1")
+        text = replace(text, pattern: #"(?<![\p{L}])ج\s*[:.]?\s*(\d)"#, with: "جزء $1")
+        text = replace(text, pattern: #"(\d)\s*هـ(?![\p{L}])"#, with: "$1 هجرية")
+        text = replace(text, pattern: #"(\d)\s*م(?![\p{L}])"#, with: "$1 ميلادية")
+        text = text.replacingOccurrences(of: "%", with: " بالمئة ")
+        text = text.replacingOccurrences(of: "٪", with: " بالمئة ")
+        // أرقام عربية مشرقية ومغربية إلى كلمات، فلا يقرأها الصوت حرفاً حرفاً.
+        text = expandNumbers(text)
+        // عبارات وأسماء مشكولة، الأطول أولاً حتى لا تسبقها أجزاؤها.
+        for (from, to) in vocalized.sorted(by: { $0.0.count > $1.0.count }) {
+            text = text.replacingOccurrences(of: from, with: to)
+        }
+        // وقفات: الفاصلة المنقوطة والنقطتان وقفة قصيرة عند الصوت.
+        text = text.replacingOccurrences(of: "؛", with: "،")
+        text = text.replacingOccurrences(of: ":", with: "،")
+        text = replace(text, pattern: #"\s+"#, with: " ")
+        text = replace(text, pattern: #" ،"#, with: "،")
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static let vocalized: [(String, String)] = [
+        ("صلى الله عليه وسلم", "صَلَّى اللهُ عَلَيْهِ وَسَلَّمَ"),
+        ("رضي الله عنهما", "رَضِيَ اللهُ عَنْهُمَا"),
+        ("رضي الله عنهم", "رَضِيَ اللهُ عَنْهُمْ"),
+        ("رضي الله عنها", "رَضِيَ اللهُ عَنْهَا"),
+        ("رضي الله عنه", "رَضِيَ اللهُ عَنْهُ"),
+        ("رحمه الله", "رَحِمَهُ اللهُ"),
+        ("حفظه الله", "حَفِظَهُ اللهُ"),
+        ("السلام عليكم", "السَّلَامُ عَلَيْكُمْ"),
+        ("وعليكم السلام", "وَعَلَيْكُمُ السَّلَامُ"),
+        ("ورحمة الله وبركاته", "وَرَحْمَةُ اللهِ وَبَرَكَاتُهُ"),
+        ("جامع البيان عن تأويل آي القرآن", "جَامِعُ الْبَيَانِ عَنْ تَأْوِيلِ آيِ الْقُرْآنِ"),
+        ("أعلام السنة المنشورة", "أَعْلَامُ السُّنَّةِ الْمَنْشُورَةِ"),
+        ("العقيدة الواسطية", "الْعَقِيدَةُ الْوَاسِطِيَّةُ"),
+        ("كتاب التوحيد", "كِتَابُ التَّوْحِيدِ"),
+        ("فتح الباري", "فَتْحُ الْبَارِي"),
+        ("صحيح البخاري", "صَحِيحُ الْبُخَارِيِّ"),
+        ("صحيح مسلم", "صَحِيحُ مُسْلِمٍ"),
+        ("محمد بن عبد الوهاب", "مُحَمَّدُ بْنُ عَبْدِ الْوَهَّابِ"),
+        ("ابن تيمية", "ابْنُ تَيْمِيَّةَ"),
+        ("ابن كثير", "ابْنُ كَثِيرٍ"),
+        ("ابن حجر", "ابْنُ حَجَرٍ"),
+        ("أبو هريرة", "أَبُو هُرَيْرَةَ"),
+        ("أبي هريرة", "أَبِي هُرَيْرَةَ"),
+        ("أبو بكر", "أَبُو بَكْرٍ"),
+        ("عمر بن الخطاب", "عُمَرُ بْنُ الْخَطَّابِ"),
+        ("عثمان بن عفان", "عُثْمَانُ بْنُ عَفَّانَ"),
+        ("علي بن أبي طالب", "عَلِيُّ بْنُ أَبِي طَالِبٍ"),
+        ("أحمد بن حنبل", "أَحْمَدُ بْنُ حَنْبَلٍ"),
+        ("البخاري", "الْبُخَارِيُّ"),
+        ("الطبري", "الطَّبَرِيُّ"),
+        ("الحكمي", "الْحَكَمِيُّ"),
+        ("الشافعي", "الشَّافِعِيُّ"),
+        ("الألباني", "الْأَلْبَانِيُّ"),
+        ("ابن باز", "ابْنُ بَازٍ"),
+        ("ابن عثيمين", "ابْنُ عُثَيْمِينَ"),
+        ("عائشة", "عَائِشَةَ"),
+        ("القرآن", "الْقُرْآنُ"),
+        ("التوحيد", "التَّوْحِيدُ"),
+        ("الشرك", "الشِّرْكُ"),
+        ("البدعة", "الْبِدْعَةُ"),
+        ("السنة", "السُّنَّةُ"),
+        ("الحديث", "الْحَدِيثُ"),
+        ("الصلاة", "الصَّلَاةُ"),
+        ("الزكاة", "الزَّكَاةُ"),
+        ("الحجاب", "الْحِجَابُ"),
+        ("اللحية", "اللِّحْيَةُ"),
+        ("الربا", "الرِّبَا"),
+        ("الغيبة", "الْغِيبَةُ"),
+        ("النميمة", "النَّمِيمَةُ"),
+    ]
+
+    private static func replace(_ text: String, pattern: String, with template: String) -> String {
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return text }
+        return regex.stringByReplacingMatches(
+            in: text, range: NSRange(text.startIndex..., in: text), withTemplate: template)
+    }
+
+    /// يوسع كل سلسلة أرقام (مشرقية ٠-٩ أو مغربية) إلى كلمات عربية
+    /// حتى مئات الألوف؛ ما فوقها يُقرأ رقماً رقماً بلا اختراع.
+    private static func expandNumbers(_ text: String) -> String {
+        let eastern: [Character: Character] = [
+            "٠": "0", "١": "1", "٢": "2", "٣": "3", "٤": "4",
+            "٥": "5", "٦": "6", "٧": "7", "٨": "8", "٩": "9",
+            "۰": "0", "۱": "1", "۲": "2", "۳": "3", "۴": "4",
+            "۵": "5", "۶": "6", "۷": "7", "۸": "8", "۹": "9",
+        ]
+        var normalized = ""
+        for ch in text { normalized.append(eastern[ch] ?? ch) }
+        guard let regex = try? NSRegularExpression(pattern: #"\d+"#) else { return normalized }
+        var result = ""
+        var lastEnd = normalized.startIndex
+        for match in regex.matches(in: normalized,
+                                   range: NSRange(normalized.startIndex..., in: normalized)) {
+            guard let range = Range(match.range, in: normalized) else { continue }
+            result += normalized[lastEnd..<range.lowerBound]
+            let digits = String(normalized[range])
+            if let value = Int(digits), value <= 999_999 {
+                result += " " + words(value) + " "
+            } else {
+                result += " " + digits.map { words(Int(String($0)) ?? 0) }
+                    .joined(separator: " ") + " "
+            }
+            lastEnd = range.upperBound
+        }
+        result += normalized[lastEnd...]
+        return result
+    }
+
+    private static func words(_ value: Int) -> String {
+        let ones = ["صفر", "واحد", "اثنان", "ثلاثة", "أربعة",
+                    "خمسة", "ستة", "سبعة", "ثمانية", "تسعة"]
+        let teens = ["عشرة", "أحد عشر", "اثنا عشر", "ثلاثة عشر", "أربعة عشر",
+                     "خمسة عشر", "ستة عشر", "سبعة عشر", "ثمانية عشر", "تسعة عشر"]
+        let tens = ["", "", "عشرون", "ثلاثون", "أربعون",
+                    "خمسون", "ستون", "سبعون", "ثمانون", "تسعون"]
+        let hundreds = ["", "مئة", "مئتان", "ثلاثمئة", "أربعمئة", "خمسمئة",
+                        "ستمئة", "سبعمئة", "ثمانمئة", "تسعمئة"]
+        func underThousand(_ n: Int) -> String {
+            var parts: [String] = []
+            if n >= 100 { parts.append(hundreds[n / 100]) }
+            let rest = n % 100
+            if rest >= 20 {
+                if rest % 10 > 0 { parts.append(ones[rest % 10]) }
+                parts.append(tens[rest / 10])
+            } else if rest >= 10 {
+                parts.append(teens[rest - 10])
+            } else if rest > 0 {
+                parts.append(ones[rest])
+            }
+            return parts.joined(separator: " و")
+        }
+        if value == 0 { return ones[0] }
+        if value < 1000 { return underThousand(value) }
+        let thousands = value / 1000
+        let rest = value % 1000
+        let head: String
+        switch thousands {
+        case 1: head = "ألف"
+        case 2: head = "ألفان"
+        case 3...9: head = ones[thousands] + " آلاف"
+        case 10: head = "عشرة آلاف"
+        default: head = underThousand(thousands) + " ألف"
+        }
+        return rest == 0 ? head : head + " و" + underThousand(rest)
     }
 }
