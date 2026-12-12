@@ -243,6 +243,38 @@ enum SheikhUniversal {
         return lines.joined(separator: "\n")
     }
 
+    /// جواب ويب مباشر أولاً: أقوى جملة من المصادر المقروءة
+    /// تطابق كلمات السؤال، منسوبة لمصدرها بعنوانه، لا مقدمات
+    /// طويلة قبل الجواب ولا إعادة صياغة مخترعة. بقية المصادر
+    /// ومقارنتها بعدها، وروابطها مرفقة.
+    static func webDirectAnswer(_ records: [ExternalRecord],
+                                query: String) -> String? {
+        let tokens = LibraryStore.tokens(query)
+        var best: (score: Int, sentence: String, title: String)?
+        for record in records.prefix(6) {
+            let pieces = record.snippet.components(
+                separatedBy: CharacterSet(charactersIn: ".\n؛"))
+            for piece in pieces {
+                let sentence = piece.trimmingCharacters(
+                    in: .whitespacesAndNewlines)
+                guard sentence.count >= 25, sentence.count <= 340
+                else { continue }
+                let normalized = LibraryStore.normalized(sentence)
+                let hits = tokens.filter {
+                    normalized.contains($0)
+                }.count
+                guard hits > 0 else { continue }
+                let score = hits * 10
+                    + (record.extracted == true ? 3 : 0)
+                if best == nil || score > (best?.score ?? 0) {
+                    best = (score, sentence, record.title)
+                }
+            }
+        }
+        guard let best else { return nil }
+        return "يا شيخ، بحسب «\(best.title)»: \(best.sentence)."
+    }
+
     // MARK: أدوات محلية: حساب وتحويل وتاريخ وتلخيص
 
     /// يرجع جواب أداة محلية إن كان الطلب حساباً أو تحويلاً أو

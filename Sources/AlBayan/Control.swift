@@ -84,6 +84,8 @@ struct ChatMessage: Identifiable {
     let isUser: Bool
     let text: String
     var passages: [DisplayPassage] = []
+    /// بقية الأدلة مطوية خلف «المزيد من الأدلة»، لا جدار نصوص.
+    var morePassages: [DisplayPassage] = []
     var hostilePassages: [DisplayPassage] = []
     var externalRecords: [ExternalRecord] = []
 
@@ -94,11 +96,13 @@ struct ChatMessage: Identifiable {
     /// القرآن والكتب المعتمدة حرفي لا يُمس. كلام المستخدم كما هو.
     init(isUser: Bool, text: String,
          passages: [DisplayPassage] = [],
+         morePassages: [DisplayPassage] = [],
          hostilePassages: [DisplayPassage] = [],
          externalRecords: [ExternalRecord] = []) {
         self.isUser = isUser
         self.text = isUser ? text : SheikhGuard.sanitizeGenerated(text)
         self.passages = passages
+        self.morePassages = morePassages
         self.hostilePassages = hostilePassages.map { passage in
             DisplayPassage(
                 id: passage.id, bookID: passage.bookID,
@@ -259,8 +263,10 @@ final class AppModel: ObservableObject {
         voice.onTranscript = { [weak self] text in
             await self?.handle(text, speakAnswer: true)
         }
+        // واجهة نظيفة فارغة كالصورة المطلوبة: ترحيب قصير واحد،
+        // والهوية والحدود وإفصاح القرآن في الإعدادات والمكتبة.
         messages = [ChatMessage(isUser: false, text:
-            "السلام عليكم يا شيخ، حياك الله. أنا شيخ: مسلم سني سلفي، ديني وعقيدتي من القرآن وكتبك المضافة فقط لا من الويب، أدافع عن التوحيد والسنة والصحابة رضي الله عنهم وأمهات المؤمنين والأنبياء عليهم السلام ورموز الدين، ولا أسبهم ولا أطعن فيهم أبداً. اسألني فوراً هنا؛ المكتبة والإعدادات زران جانبيان. القرآن عندي نص Tanzil العثماني 1.1 من tanzil.net، CC BY 3.0، يُنزَّل تلقائياً الآن إن لم يكن محفوظاً ولا يحجب كلامنا، وهو ليس ملف مجمع الملك فهد 3.0 ولا خطه. أنا عقل خاص في الكود بلا نموذج خارجي، فهمي الحر أضيق من نموذج لغوي، والدين والحلال والحرام من القرآن وكتبك وحدها باقتباس ومرجع، وإن غاب النص قلت: لم أجده في مكتبتك.")]
+            "وعليكم السلام يا شيخ، حياك الله. اسألني من كتبك، أو عن أي شخصية أو واقعة فأبحث لك بمصادر.")]
         // تنزيل القرآن تلقائياً عند أول تشغيل في الخلفية؛
         // المحادثة والكيبورد والصوت حاضرون فوراً ولا ينتظرونه.
         let quranStore = quran
@@ -327,6 +333,21 @@ final class AppModel: ObservableObject {
             if case .legacyBook(let id) = route { return id != request.legacyID }
             return true
         }
+    }
+
+    /// محادثة جديدة من الزر أعلى اليمين: تمسح الرسائل والموضوع
+    /// الجاري فقط، لا الكتب ولا التفضيلات المحفوظة بأمره.
+    func newConversation() {
+        messages = [ChatMessage(isUser: false, text:
+            "وعليكم السلام يا شيخ، حياك الله. اسألني من كتبك، أو عن أي شخصية أو واقعة فأبحث لك بمصادر.")]
+        lastTopic = nil
+        lastTopicReligious = false
+        discussionTopic = nil
+        pendingClarification = nil
+        pendingQuiz = nil
+        lastResults = []
+        activeKeyboardID = nil
+        path = []
     }
 
     /// قصد الحوار أولاً، ثم أوامر معلنة، ثم سؤال ديني من الكتب،
@@ -504,6 +525,19 @@ final class AppModel: ObservableObject {
             memory.remember(topic: text, sources: [])
             saveMemory()
             await replyDialogue(tool, speakAnswer: speakAnswer)
+            return
+        }
+
+        // شخصية أو واقعة أو شيء خارج الدين والكتب: الويب
+        // تلقائياً بمصادر، حتى بلا كلمة «ابحث»، وقبل الاختبار
+        // المعلق والنقاش والتوضيح حتى لا يحبس السؤالَ شيء.
+        // الدين والحلال والحرام محروسان داخل WebIntent للكتب.
+        if let webQuery = WebIntent.query(for: text),
+           !webQuery.isEmpty,
+           SheikhDialogue.classify(normalized: value,
+                                   original: text) == nil {
+            await answerWeb(webQuery, original: text,
+                            speakAnswer: speakAnswer)
             return
         }
 
@@ -718,15 +752,25 @@ final class AppModel: ObservableObject {
             await answer(query, speakAnswer: speakAnswer)
             return
         }
-        // سؤال عام واقعي (ما/كيف/متى/أين/شنو/ليش): الويب بمصادر.
+        // سؤال شخصية حجبه حارس الدين (صحابي أو علم من كتبه أو
+        // حكم شرعي): سيرته وحكمه من القرآن والكتب لا الويب.
+        if WebIntent.isPersonQuestion(value) {
+            await answer(query, speakAnswer: speakAnswer)
+            return
+        }
+        // أي سؤال أو موضوع خارج الدين والكتب ولم يكن حواراً:
+        // الويب تلقائياً بمصادر، لا «لا أعرف» ولا نقاش فارغ.
+        // الدين وصل هنا فقط إن كان دينياً فأخذه مسار الكتب فوق.
         let questionWords = ["ما ", "ماذا", "كيف", "متى", "اين", "شنو",
                              "ليش", "لماذا", "كم ", "هل ", "منو", "وين",
-                             "شكد", "من ", "اشرح", "عرف"]
-        if questionWords.contains(where: { value.hasPrefix($0) || value.contains(" " + $0) }) {
+                             "شكد", "من ", "اشرح", "عرف", "تعرف",
+                             "حدثني", "كلمني", "احجيلي"]
+        if questionWords.contains(where: { value.hasPrefix($0) || value.contains(" " + $0) })
+            || SheikhDialogue.words(value).count >= 4 {
             await answerWeb(query, original: text, speakAnswer: speakAnswer)
             return
         }
-        // كلام قصير غامض: اسأل ولا ترمِ مقاطع عشوائية.
+        // كلام قصير غامض بلا سؤال: اسأل ولا ترمِ مقاطع عشوائية.
         if SheikhDialogue.words(value).count <= 3 {
             pendingClarification = text
             await replyDialogue(
@@ -851,7 +895,7 @@ final class AppModel: ObservableObject {
                                            memory: memory),
                 speakAnswer: speakAnswer)
         case .confession(let query):
-            note("يا شيخ، ما أجاملك في دينك ولا أميّع الحكم. هذا كلام القرآن وكتبك بنصه، اقرأه وارجع:")
+            // حسم مباشر بجرأة ثم الدليل، وحث على الرجوع.
             await answer(query, speakAnswer: speakAnswer)
         case .ack:
             if let topic = discussionTopic {
@@ -901,7 +945,8 @@ final class AppModel: ObservableObject {
             }
         case .followUpWhy:
             if let topic = lastTopic, lastTopicReligious {
-                note("ليش؟ الجواب من نص كتبك نفسه لا من عندي يا شيخ:")
+                // «ليش» بعد حكم: يعيد الحسم وصلته بلفظ النص،
+                // لا جدار نصوص جديداً.
                 await answer(topic, speakAnswer: speakAnswer)
             } else if let topic = discussionTopic ?? lastTopic {
                 await replyDialogue(
@@ -967,18 +1012,28 @@ final class AppModel: ObservableObject {
             lastResults = passages
         }
         activity = .verifying
-        var lines = ["يا شيخ، بحثت فعلاً خلف الكواليس بلا نافذة تشاهدها في: \(outcome.searched.joined(separator: "، "))."]
+        // الجواب المباشر أولاً من أقوى مصدر مقروء، لا مقدمات.
+        // الفشل يظهر صراحة: شبكة أو سقف استعمال، لا «لا أعرف».
+        var lines: [String] = []
+        if let direct = SheikhUniversal.webDirectAnswer(
+            outcome.records, query: query) {
+            lines.append(direct)
+        } else if outcome.records.isEmpty {
+            lines.append(outcome.failures.isEmpty
+                ? "يا شيخ، بحثت في الويب فعلاً عن «\(query)» ولم ترجع نتيجة كافية، وهذا لا يعني عدم الوجود، ولن أخترع جواباً."
+                : "يا شيخ، بحثت في الويب فعلاً عن «\(query)» وتعذّر عليّ الجواب: \(outcome.failures.joined(separator: "؛ ")). هذا فشل بحث أو شبكة أو سقف استعمال، مو أني ما أعرف؛ كتبك ودينك ما تأثرا، وجرّب بعد شوية.")
+        } else {
+            lines.append("يا شيخ، هذه أهم ما قرأته عن «\(query)» من مصادره المرفقة بعناوينها وروابطها.")
+        }
         if ["حكامنا", "نظامنا", "حكومتنا", "رئيسنا", "دولتنا"]
             .contains(where: { LibraryStore.normalized(original).contains($0) }) {
             lines.append("فهمت «نا» على العراق من سياقك يا شيخ؛ إن كنت تقصد بلداً آخر فصححني. وهذه معرفة حالية من بحث الآن بمصادره وتواريخه، لا معلومة محفوظة قديمة عندي.")
         }
-        if !outcome.failures.isEmpty {
-            lines.append("تعذّر: \(outcome.failures.joined(separator: "؛ ")).")
+        if !outcome.records.isEmpty, !outcome.failures.isEmpty {
+            lines.append("تعذّر جزء من البحث: \(outcome.failures.joined(separator: "؛ ")).")
         }
-        if outcome.records.isEmpty {
-            lines.append("لم أجد نتيجة كافية، وهذا لا يعني عدم الوجود، ولن أخترع جواباً. الاستعلام وحده ذهب إلى Tavily، لا كتبك ولا محادثتك.")
-        } else {
-            lines.append("هذه وقائع قرأتها من مصادر خارجية منسوبة إليها بعناوينها وروابطها وتاريخها، ليست دليلاً دينياً ولا تدخل مكتبتك. الاستعلام وحده ذهب إلى Tavily. عن الأشخاص لا مدح ولا ذم من عندي؛ فرّق في المصدر بين كلام الشخص نفسه وكلام غيره عنه، وانتبه للتعارض وعدم التحقق.")
+        if !outcome.records.isEmpty {
+            lines.append("المصادر تحت بعناوينها وروابطها وتاريخها، وقائع فقط لا دليل ديني ولا تدخل مكتبتك، والاستعلام وحده ذهب إلى Tavily. عن الأشخاص لا مدح ولا ذم من عندي؛ فرّق بين كلام الشخص نفسه وكلام غيره عنه.")
         }
         if religious {
             lines.append(passages.isEmpty
@@ -998,15 +1053,9 @@ final class AppModel: ObservableObject {
         memory.recordAssistant(lines.joined(separator: "\n"))
         saveMemory()
         if speakAnswer {
-            if outcome.records.isEmpty {
-                await voice.speakAndWait("يا شيخ، بحثت في الويب ولم أجد نتيجة كافية، ولن أخترع جواباً.")
-            } else {
-                // ينطق أهم مصدرين بعنوانيهما؛ بقية المصادر وروابطها في المحادثة.
-                let spoken = outcome.records.prefix(2).map {
-                    "من مصدر: \($0.title). \(String($0.snippet.prefix(450)))"
-                }.joined(separator: " ومصدر آخر: ")
-                await voice.speakAndWait(spoken)
-            }
+            // ينطق الجواب المباشر أولاً كما ظهر، لا قراءة مصادر.
+            await voice.speakAndWait(
+                String((lines.first ?? "").prefix(700)))
         }
     }
 
@@ -1443,17 +1492,29 @@ final class AppModel: ObservableObject {
         isAnswering = true
         defer { isAnswering = false; activity = nil }
         activity = .thinking
-        let trusted = await store.search(query, category: .trusted,
-                                         onBook: { [weak self] title in
-                                             self?.activity = .searchingBook(title)
-                                         })
+        // استعلامات معلنة إلى لفظ الدليل الحاسم في الكتب، كل
+        // لفظ بحث مستقل تُدمج نتائجه بلا تكرار، حتى تصل الآية
+        // والحديث معاً لا مقاطع حول الموضوع فقط.
+        var trusted: [DisplayPassage] = []
+        var seenIDs: Set<String> = []
+        for searchQuery in SheikhDirectAnswer.searchQueries(query) {
+            let found = await store.search(
+                searchQuery, category: .trusted,
+                onBook: { [weak self] title in
+                    self?.activity = .searchingBook(title)
+                })
+            for passage in found where !seenIDs.contains(passage.id) {
+                seenIDs.insert(passage.id)
+                trusted.append(passage)
+            }
+        }
         activity = .executing("أفحص خانة الكتب المعادية للتحذير…")
         let hostile = await store.search(query, category: .hostile)
         activity = .verifying
-        // ترتيب أدلة وإزالة تكرار وتجميع بحسب الكتاب وفحص ذاتي
-        // للمعرفات والعزل قبل أي عرض؛ الضعيف المكرر لا يُرمى عليك.
-        let cap = memory.prefersShort ? 3 : memory.prefersLong ? 8 : 6
-        let rankedResult = SheikhMind.rank(trusted, query: query, cap: cap)
+        // ترتيب أدلة وإزالة تكرار وفحص ذاتي للمعرفات والعزل قبل
+        // أي عرض؛ المعروض دليل أو دليلان والباقي مطوي.
+        let rankedResult = SheikhMind.rank(trusted, query: query,
+                                           cap: 8)
         let ranked = SheikhMind.selfCheck(rankedResult.ranked)
         let passages = ranked.map { $0.passage }
         lastResults = passages
@@ -1491,20 +1552,26 @@ final class AppModel: ObservableObject {
             if speakAnswer { await voice.speakAndWait(text) }
             return
         }
-        let normalizedQuery = LibraryStore.normalized(query)
-        let summary = SheikhMind.evidenceSummary(
-            ranked, omitted: rankedResult.omitted,
-            conditional: SheikhMind.isConditional(normalizedQuery),
-            negated: SheikhMind.hasNegation(normalizedQuery),
-            exception: SheikhMind.hasException(normalizedQuery))
-        messages.append(ChatMessage(isUser: false, text: summary,
-                                    passages: passages,
-                                    hostilePassages: hostile))
-        memory.recordAssistant(summary)
+        // جواب مباشر أولاً من لفظ نص راجع بمعرفه، ثم دليل أو
+        // دليلان قصيران، والباقي خلف «المزيد من الأدلة».
+        let direct = SheikhDirectAnswer.compose(
+            query: query, ranked: ranked,
+            prefersLong: memory.prefersLong)
+        let text = direct.headline + "\n" + direct.explanation
+        lastResults = direct.primary + direct.more
+        messages.append(ChatMessage(
+            isUser: false, text: text,
+            passages: direct.primary,
+            morePassages: direct.more,
+            hostilePassages: Array(hostile.prefix(2))))
+        memory.recordAssistant(text)
         saveMemory()
-        if speakAnswer, let first = passages.first {
+        if speakAnswer {
+            let evidence = direct.primary.first.map {
+                " والدليل من \($0.bookTitle)، \($0.locator): \(String($0.text.prefix(320)))"
+            } ?? ""
             await voice.speakAndWait(
-                "\(first.bookTitle). \(first.locator). \(String(first.text.prefix(800)))")
+                String((direct.headline + evidence).prefix(900)))
         }
     }
 

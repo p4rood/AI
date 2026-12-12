@@ -68,9 +68,12 @@ struct DisplayPassage: Codable, Hashable, Identifiable {
     let bookTitle: String
     let locator: String
     let heading: String
+    /// المعروض في المحادثة: اقتباس قصير حرفي عادة، لا جدار نص.
     let text: String
     let category: BookCategory
     let provisional: Bool
+    /// النص الكامل خلف فتح المقطع إن كان المعروض مقتطفاً منه.
+    var fullText: String? = nil
 }
 
 struct InstalledInfo: Codable {

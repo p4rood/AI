@@ -310,9 +310,12 @@ enum SheikhDialogue {
             || value == "هلا"
         if greeting {
             let questionWords = ["حكم", "يجوز", "حلال", "حرام", "من هو",
-                                 "ما هو", "كيف", "لماذا", "ليش", "شنو",
+                                 "من هي", "منو", "تعرف", "ما هو", "كيف",
+                                 "لماذا", "ليش", "شنو", "وين", "متى", "كم",
                                  "افتح", "ابحث", "ناقشني", "علمني"]
-            if short || !has(questionWords) { return Result(kind: .greeting) }
+            // تحية معها سؤال ولو قصيرة: تُرد التحية ثم يُعالج
+            // السؤال، فلا يبتلع «السلام عليكم من هو فلان» سؤاله.
+            if !has(questionWords) { return Result(kind: .greeting) }
             var rest = original
             for prefix in ["السلام عليكم ورحمة الله وبركاته", "السلام عليكم",
                            "سلام عليكم", "مرحبا", "أهلا وسهلا", "اهلا وسهلا",
@@ -1059,5 +1062,321 @@ enum SheikhMind {
         \(question)
         جاوب في المحادثة؛ أصحح بمطابقة كلمات جوابك مع كلمات النص وحده، لا من خارج كتبك، وأعدّل مستواك.
         """
+    }
+}
+
+
+// MARK: - محرك الجواب المباشر (أولوية جهاز 2026-12-13)
+//
+// لا رمي نصوص: يفهم السؤال، ويجيب مباشرة أولاً بجملة حاسمة
+// مستخرجة من لفظ نص موجود فعلاً في نتائج البحث بمعرفه، ثم أقوى
+// دليل أو دليلين فقط عادة (آية وحديث إن وجدا) باقتباس قصير
+// حرفي ومرجع، وشرح صلة الدليل بالسؤال من ألفاظ النص نفسه لا
+// اختراعاً. بقية النصوص خلف «المزيد من الأدلة». لا جواب محفوظاً
+// بلا معرفات أدلة حقيقية: إن لم يوجد لفظ حسم في النصوص قالها
+// صراحة ولم يخترع حكماً. أسئلة نعم/لا تبدأ بنعم أو لا إن حسمتها
+// النصوص، مع القيد المهم إن وجد.
+enum SheikhDirectAnswer {
+    struct Result {
+        let headline: String
+        let explanation: String
+        let primary: [DisplayPassage]
+        let more: [DisplayPassage]
+        let evidenceIDs: [String]
+    }
+
+    /// استعلامات بحث معلنة لمواضيع يعرف لفظ دليلها في الكتب،
+    /// حتى يصل البحث إلى النص الحاسم نفسه لا مقاطع حول الموضوع.
+    /// كل لفظ دليل استعلام مستقل يُدمج، فلا يخفف توسيع طويل
+    /// واحد شرط المطابقة فيضيع الحديث والآية معاً. التوسيع
+    /// للبحث فقط؛ الجواب لا يثبت إلا بنص راجع بمعرفه.
+    static func searchQueries(_ query: String) -> [String] {
+        let value = LibraryStore.normalized(query)
+        var queries = [query]
+        if value.contains("صلاه"),
+           ["ترك", "تارك", "يترك", "ما يصلي", "لا يصلي", "اضاع"]
+            .contains(where: { value.contains($0) }) {
+            queries.append("بين الرجل وبين الشرك والكفر ترك الصلاة")
+            queries.append("فإن تابوا وأقاموا الصلاة فإخوانكم في الدين")
+            queries.append("أضاعوا الصلاة واتبعوا الشهوات")
+        }
+        if value.contains("غناء") || value.contains("اغاني")
+            || value.contains("معازف") || value.contains("موسيقي") {
+            queries.append("يستحلون الحر والحرير والخمر والمعازف")
+        }
+        if value.contains("لحيه") {
+            queries.append("أعفوا اللحى وقصوا الشوارب خالفوا المشركين")
+        }
+        if value.contains("ربا") {
+            queries.append("أحل الله البيع وحرم الربا")
+        }
+        if value.contains("خمر") {
+            queries.append("إنما الخمر والميسر والأنصاب والأزلام رجس فاجتنبوه")
+        }
+        if value.contains("توحيد") {
+            queries.append("وما خلقت الجن والإنس إلا ليعبدون")
+            queries.append("اعبدوا الله ولا تشركوا به شيئا")
+        }
+        return queries
+    }
+
+    private struct Verdict {
+        let kind: String
+        let phrase: String
+        let passage: DisplayPassage
+        let score: Double
+    }
+
+    /// أصناف الحسم بلفظ النصوص نفسها، بصيغة ما بعد التجريد.
+    private static let verdictPhrases: [(String, [String])] = [
+        ("kufr", ["فقد كفر", "بين الشرك والكفر", "اسم الكفر",
+                  "كفر", "شرك", "كافر", "مشرك"]),
+        ("haram", ["لا يجوز", "حرام", "محرم", "حرم الله", "نهي عن",
+                   "اجتنبوه", "رجس"]),
+        ("wajib", ["واجب", "فرض", "يجب", "كتب عليكم"]),
+        ("bidah", ["بدعه", "محدثه", "كل بدعه ضلاله"]),
+        ("makruh", ["مكروه", "يكره"]),
+        ("halal", ["حلال", "مباح", "يجوز", "لا باس"]),
+        ("sunnah", ["سنه", "مستحب", "يستحب"]),
+    ]
+
+    private static let verdictWords: Set<String> = [
+        "كافر", "كفر", "شرك", "حلال", "حرام", "يجوز", "حكم", "مسلم",
+        "واجب", "فرض", "مكروه", "مباح", "سنه", "بدعه", "يصير",
+        "ممنوع", "مسموح",
+    ]
+
+    static func compose(query: String,
+                        ranked: [SheikhMind.RankedEvidence],
+                        prefersLong: Bool) -> Result {
+        let value = LibraryStore.normalized(query)
+        let subjectTokens = LibraryStore.tokens(query)
+            .filter { !verdictWords.contains($0) }
+        let subjectForms = PrivateBrain.queryGroups(subjectTokens)
+            .flatMap { $0 }
+        let verdict = bestVerdict(ranked: ranked,
+                                  subjectForms: subjectForms,
+                                  queryValue: value)
+        let primary = selectPrimary(ranked: ranked, verdict: verdict,
+                                    subjectForms: subjectForms,
+                                    cap: prefersLong ? 3 : 2)
+        let primaryIDs = Set(primary.map { $0.id })
+        let more = ranked.map { $0.passage }
+            .filter { !primaryIDs.contains($0.id) }
+            .prefix(6)
+            .map { excerpted($0, subjectForms: subjectForms,
+                             verdictPhrase: verdict?.phrase) }
+        let shown = primary.map {
+            excerpted($0, subjectForms: subjectForms,
+                      verdictPhrase: verdict?.phrase)
+        }
+        let (headline, explanation) = wording(
+            query: query, value: value, verdict: verdict,
+            primary: shown, subjectTokens: subjectTokens)
+        return Result(headline: headline, explanation: explanation,
+                      primary: shown, more: Array(more),
+                      evidenceIDs: shown.map { $0.id })
+    }
+
+    /// أقوى لفظ حسم قريب من موضوع السؤال في نص راجع فعلاً.
+    /// القرب شرط: لفظ «حرام» في آخر الكتاب لا يحسم سؤالاً عنه.
+    private static func bestVerdict(
+        ranked: [SheikhMind.RankedEvidence],
+        subjectForms: [String], queryValue: String) -> Verdict? {
+        var best: Verdict?
+        for item in ranked {
+            let haystack = QuranText.searchNormalized(
+                item.passage.heading + " " + item.passage.text)
+            let subjectAt = subjectForms.compactMap {
+                haystack.range(of: $0)?.lowerBound
+            }
+            guard !subjectAt.isEmpty else { continue }
+            for (kind, phrases) in verdictPhrases {
+                for phrase in phrases {
+                    guard let range = haystack.range(of: phrase)
+                    else { continue }
+                    let distance = subjectAt.map {
+                        abs(haystack.distance(from: $0,
+                                              to: range.lowerBound))
+                    }.min() ?? Int.max
+                    guard distance <= 260 else { continue }
+                    var score = item.coverage * 10
+                        + Double(max(0, 260 - distance)) / 26
+                        + Double(phrase.count) / 4
+                    // صنف الحسم الموافق لصيغة السؤال يتقدم لفظاً
+                    // عابراً من صنف آخر في المقطع نفسه.
+                    if kind == "kufr",
+                       queryValue.contains("كافر")
+                        || queryValue.contains("كفر") { score += 6 }
+                    if kind == "haram" || kind == "halal",
+                       queryValue.contains("حلال")
+                        || queryValue.contains("حرام")
+                        || queryValue.contains("يجوز")
+                        || queryValue.contains("يصير") { score += 6 }
+                    if kind == "wajib",
+                       queryValue.contains("واجب")
+                        || queryValue.contains("فرض") { score += 6 }
+                    if item.passage.bookID == "quran-tanzil" {
+                        score += 2
+                    }
+                    if ["bukhari", "muslim"].contains(
+                        item.passage.bookID) { score += 2 }
+                    if QuranText.searchNormalized(item.passage.heading)
+                        .contains(phrase) { score += 3 }
+                    if best == nil || score > (best?.score ?? 0) {
+                        best = Verdict(kind: kind, phrase: phrase,
+                                       passage: item.passage,
+                                       score: score)
+                    }
+                }
+            }
+        }
+        return best
+    }
+
+    /// دليل أو دليلان: آية إن وجدت بموضوع السؤال، ونص الحسم،
+    /// وإلا أقوى نصين من كتابين مختلفين. لا جدار نصوص.
+    private static func selectPrimary(
+        ranked: [SheikhMind.RankedEvidence], verdict: Verdict?,
+        subjectForms: [String], cap: Int) -> [DisplayPassage] {
+        var chosen: [DisplayPassage] = []
+        func add(_ passage: DisplayPassage?) {
+            guard let passage, chosen.count < cap,
+                  !chosen.contains(where: { $0.id == passage.id })
+            else { return }
+            chosen.append(passage)
+        }
+        add(ranked.first { item in
+            item.passage.bookID == "quran-tanzil"
+                && subjectForms.contains(where: { form in
+                    QuranText.searchNormalized(item.passage.text)
+                        .contains(form)
+                })
+        }?.passage)
+        add(verdict?.passage)
+        for item in ranked where chosen.count < cap {
+            if chosen.contains(where: {
+                $0.bookTitle == item.passage.bookTitle
+            }), ranked.count > cap { continue }
+            add(item.passage)
+        }
+        if chosen.isEmpty { add(ranked.first?.passage) }
+        return chosen
+    }
+
+    /// اقتباس قصير حرفي: نافذة حول لفظ الحسم أو الموضوع من النص
+    /// الأصلي كما هو، والنص الكامل يبقى خلف فتح المقطع.
+    static func excerpted(_ passage: DisplayPassage,
+                          subjectForms: [String],
+                          verdictPhrase: String?) -> DisplayPassage {
+        if passage.bookID == "quran-tanzil"
+            || passage.text.count <= 460 { return passage }
+        let anchors = ["ترك الصلاة", "الصلاة", "المعازف", "اللحى",
+                       "الربا", "الخمر", "التوحيد"]
+            + subjectForms.filter { $0.count >= 3 }
+        var center: String.Index?
+        for anchor in anchors {
+            if let range = passage.text.range(of: anchor) {
+                center = range.lowerBound
+                break
+            }
+        }
+        guard let center else {
+            return copy(passage,
+                        text: String(passage.text.prefix(440)) + "…")
+        }
+        let start = passage.text.index(
+            center, offsetBy: -200,
+            limitedBy: passage.text.startIndex)
+            ?? passage.text.startIndex
+        let end = passage.text.index(
+            center, offsetBy: 260,
+            limitedBy: passage.text.endIndex)
+            ?? passage.text.endIndex
+        var excerpt = String(passage.text[start..<end])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if start > passage.text.startIndex { excerpt = "…" + excerpt }
+        if end < passage.text.endIndex { excerpt += "…" }
+        return copy(passage, text: excerpt)
+    }
+
+    private static func copy(_ passage: DisplayPassage,
+                             text: String) -> DisplayPassage {
+        DisplayPassage(id: passage.id, bookID: passage.bookID,
+                       bookTitle: passage.bookTitle,
+                       locator: passage.locator,
+                       heading: passage.heading, text: text,
+                       category: passage.category,
+                       provisional: passage.provisional,
+                       fullText: passage.fullText ?? passage.text)
+    }
+
+    private static func wording(
+        query: String, value: String, verdict: Verdict?,
+        primary: [DisplayPassage],
+        subjectTokens: [String]) -> (String, String) {
+        let subject = subjectTokens.isEmpty
+            ? "هذا" : subjectTokens.prefix(3).joined(separator: " ")
+        let yesNo = value.hasPrefix("هل") || value.contains(" هل ")
+            || value.contains("يصير") || value.contains("يجوز")
+        guard let verdict else {
+            let first = primary.first
+            let quote = first.map {
+                String($0.text.prefix(200))
+            } ?? ""
+            let headline = first == nil
+                ? "يا شيخ، لم أجده في مكتبتك."
+                : "يا شيخ، أقوى ما في كتبك في «\(subject)» هو هذا النص، ولم أجد فيه لفظ حسم صريحاً بسؤالك، فلن أخترع حكماً: «\(quote)»"
+            let explanation = first.map {
+                "هذا من \($0.bookTitle) — \($0.locator)، واقتباسه القصير تحت بمرجعه، وبقية النصوص خلف «المزيد من الأدلة». إن قصدت غير هذا فقل «لا أقصد هذا، قصدي كذا»."
+            } ?? "لن أخترع جواباً من خارجها."
+            return (headline, explanation)
+        }
+        let prayerLeaving = value.contains("صلاه")
+            && ["ترك", "تارك", "يترك", "ما يصلي", "لا يصلي"]
+                .contains(where: { value.contains($0) })
+        let headline: String
+        switch verdict.kind {
+        case "kufr":
+            if prayerLeaving {
+                headline = "نعم يا شيخ، تارك الصلاة كافر. النص سمّى تركها كفراً وشركاً بلفظه، فلا أميّع الحكم ولا أجاملك فيه."
+            } else if value.contains("مسلم")
+                        && !value.contains("كافر") {
+                headline = "لا يا شيخ، ليس هذا من الإسلام في نص كتبك؛ النص قرنه بلفظ «\(verdict.phrase)»."
+            } else {
+                headline = yesNo
+                    ? "نعم يا شيخ، هذا كفر بحسب نص كتبك المرفق بلفظه."
+                    : "هذا كفر يا شيخ بحسب نص كتبك المرفق بلفظه."
+            }
+        case "haram":
+            headline = value.contains("يجوز") || value.contains("يصير")
+                ? "لا يا شيخ، لا يجوز؛ هذا حرام بحسب نص كتبك المرفق بلفظه."
+                : "هذا حرام يا شيخ بحسب نص كتبك المرفق بلفظه، فلا تقربه."
+        case "wajib":
+            headline = yesNo
+                ? "نعم يا شيخ، هذا واجب بحسب نص كتبك المرفق بلفظه."
+                : "هذا واجب يا شيخ بحسب نص كتبك المرفق بلفظه."
+        case "bidah":
+            headline = "هذه بدعة يا شيخ بحسب نص كتبك المرفق بلفظه، فاتركها."
+        case "makruh":
+            headline = "هذا مكروه يا شيخ بحسب نص كتبك المرفق بلفظه."
+        case "halal":
+            headline = yesNo
+                ? "نعم يا شيخ، يجوز؛ نص كتبك المرفق يقرنه بلفظ «\(verdict.phrase)»."
+                : "هذا مباح يا شيخ بحسب نص كتبك المرفق بلفظه."
+        default:
+            headline = "هذا سنة يا شيخ بحسب نص كتبك المرفق بلفظه."
+        }
+        var explanation = "صلة الدليل بسؤالك: النص في \(verdict.passage.bookTitle) — \(verdict.passage.locator) يذكر موضوعك ويقرنه بلفظ «\(verdict.phrase)» قريباً منه، فهو حسم في سؤالك لا مجرد ذكر عابر. الاقتباس القصير تحت حرفي بمرجعه، وبقية النصوص خلف «المزيد من الأدلة»."
+        if verdict.kind == "kufr" {
+            explanation += " والقيد الذي لا أتجاوزه: هذا حكم النص على الفعل ومن تركه؛ تنزيله على شخص بعينه لا أطلقه من سؤال عام بلا تحقق حاله، فارجع إلى الصلاة ولا تؤخر التوبة."
+        }
+        if SheikhMind.isConditional(value) {
+            explanation += " وانتبه لشرطك في السؤال وطبّقه على لفظ النص كما هو."
+        }
+        if SheikhMind.hasException(value) {
+            explanation += " واستثناءك بـ«بس/لكن/إلا» يحتاج نصاً يذكر حالك المستثناة بلفظها؛ إن لم تجده في المرفق فحدّدها وأبحث بكلماتها."
+        }
+        return (headline, explanation)
     }
 }

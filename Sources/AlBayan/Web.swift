@@ -105,23 +105,58 @@ enum WebIntent {
         return ruler && !strongReligious
     }
 
+    /// سؤال شخصية بصيغه الفصحى والعراقية: «من هو فلان»،
+    /// «فلان منو»، «تعرف فلان»، «شنو تعرف عن فلان»،
+    /// «حدثني/احجيلي عن فلان». سبب فشل الشخصيات قبلاً أن
+    /// التوجيه لم يعرف إلا «من هو/من هي»، فسقطت بقية الصيغ
+    /// في التوضيح أو النقاش أو بحث الكتب ولم تصل الويب أبداً.
+    static func isPersonQuestion(_ value: String) -> Bool {
+        let markers = ["من هو", "من هي", "منو هو", "منو هي",
+                       "هل تعرف", "تعرف ", "شنو تعرف عن",
+                       "ماذا تعرف عن", "حدثني عن", "احجيلي عن",
+                       "احكي لي عن", "كلمني عن", "سيره ", "سيرة "]
+        if markers.contains(where: { value.contains($0) }) {
+            return true
+        }
+        // «فلان منو؟» اسم ثم منو في الآخر.
+        let words = SheikhDialogue.words(value)
+        return words.count >= 2 && words.last == "منو"
+    }
+
     /// يعيد استعلام الويب إن كان السؤال واقعياً أو صريح الويب، وإلا nil.
+    /// أي شخصية أو اسم أو واقعة خارج الدين والكتب تذهب تلقائياً
+    /// حتى بلا كلمة «ابحث»؛ الدين والحلال والحرام وحدهما محروسان.
     static func query(for raw: String) -> String? {
         let value = LibraryStore.normalized(raw)
         let explicit = explicitTriggers.contains { value.contains($0) }
-        let person = value.hasPrefix("هل تعرف") || value.contains("من هو") || value.contains("من هي")
-            || value.contains("منو هو") || value.contains("منو هي")
+        let person = isPersonQuestion(value)
         let factual = factualTriggers.contains { value.contains($0) }
             || isRulerQuestion(value)
         guard explicit || person || factual else { return nil }
         // شرح مفهوم ديني للكتب، وشرح مفهوم واقعي للويب بمصادر.
-        if value.contains("اشرح"), !explicit,
+        if value.contains("اشرح"), !explicit, !person,
            SheikhDialogue.isReligious(value) { return nil }
-        if hasReligiousGuard(value), !explicit,
+        // حارس الدين القوي وحده يحبس سؤال الشخصية في الكتب:
+        // «من هو» مع «حلال/حرام/يجوز/فتوى» حكم لا ترجمة شخص،
+        // أما اسم فيه «حديث» أو «توحيد» فشخص يبحث عنه في الويب.
+        let strongGuard = ["حلال", "حرام", "يجوز", "فتوي",
+                           "حكم شرعي", "ما حكم"]
+            .contains { value.contains($0) }
+        if strongGuard, !explicit, !isRulerQuestion(value) {
+            return nil
+        }
+        if hasReligiousGuard(value), !explicit, !person,
            !isRulerQuestion(value) { return nil }
         if person, !explicit,
-           value.contains("الله") || value.contains("النبي") || value.contains("الرسول") {
-            return nil
+           SheikhDialogue.words(value).count <= 6,
+           ["من هو الله", "من هو النبي", "من هو الرسول",
+            "من هي عائشه", "من هو ابو بكر", "من هو عمر بن الخطاب",
+            "من هو علي بن ابي طالب", "من هو عثمان بن عفان",
+            "من هو ابن تيميه", "من هو محمد بن عبد الوهاب",
+            "من هو البخاري", "من هو مسلم", "من هو الطبري",
+            "من هو ابن حجر", "من هو الحكمي"]
+            .contains(where: { value.contains($0) }) {
+            return nil // سيرة دينية من القرآن والكتب، لا الويب
         }
         return cleaned(raw)
     }
@@ -130,7 +165,9 @@ enum WebIntent {
         var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         let prefixes = ["ابحث في الويب عن ", "ابحث على الإنترنت عن ", "ابحث في الإنترنت عن ",
                         "ابحث خارج كتبي عن ", "ابحث في النت عن ", "هل تعرف ",
-                        "من هو ", "من هي ", "ابحث عن ", "ابحث "]
+                        "شنو تعرف عن ", "ماذا تعرف عن ", "حدثني عن ",
+                        "احجيلي عن ", "احكي لي عن ", "كلمني عن ",
+                        "من هو ", "من هي ", "تعرف ", "ابحث عن ", "ابحث "]
         for prefix in prefixes where text.hasPrefix(prefix) {
             text = String(text.dropFirst(prefix.count))
             break

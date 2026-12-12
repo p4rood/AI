@@ -80,7 +80,7 @@ struct SheikhActivityView: View {
                 Image(systemName: activity.symbol)
                 Text(activity.label).bold()
                 Circle()
-                    .fill(Color.accentColor)
+                    .fill(Color.black.opacity(0.55))
                     .frame(width: 8, height: 8)
                     .scaleEffect(pulsing ? 1.5 : 0.7)
                     .opacity(pulsing ? 1 : 0.4)
@@ -88,7 +88,7 @@ struct SheikhActivityView: View {
             .font(.caption)
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
-            .background(Color.accentColor.opacity(0.12), in: Capsule())
+            .background(Color(white: 0.95), in: Capsule())
             .animation(.easeInOut(duration: 0.6).repeatForever(autoreverses: true),
                        value: pulsing)
             .onAppear { pulsing = true }
@@ -451,14 +451,16 @@ private struct PassageView: View {
                 // المعادي يوصف محايداً إن حمل إساءة إلى محمي،
                 // فلا يتكرر لفظ سبّه عرضاً ولا نطقاً.
                 Text(passage.category == .hostile
-                     ? SheikhGuard.sanitizeHostileDisplay(passage.text)
-                     : passage.text)
+                     ? SheikhGuard.sanitizeHostileDisplay(
+                        passage.fullText ?? passage.text)
+                     : (passage.fullText ?? passage.text))
                     .textSelection(.enabled)
                 HStack {
                     Button("استمع") {
                         model.voice.speak(passage.category == .hostile
-                            ? SheikhGuard.sanitizeHostileDisplay(passage.text)
-                            : passage.text)
+                            ? SheikhGuard.sanitizeHostileDisplay(
+                                passage.fullText ?? passage.text)
+                            : (passage.fullText ?? passage.text))
                     }
                     Button("أوقف الصوت") { model.voice.stopSpeaking() }
                     Button("رجوع") { Task { await model.perform(.back) } }
@@ -476,15 +478,49 @@ private struct PassageView: View {
     }
 }
 
+/// صورة شيخ أعلى الوسط كالصورة المطلوبة: وجه هادئ وثوب بيج،
+/// مرسومة بأشكال SwiftUI لأن لا صورة مرفقة داخل الحزمة.
+private struct SheikhAvatar: View {
+    var body: some View {
+        ZStack {
+            Capsule()
+                .fill(Color(red: 0.91, green: 0.85, blue: 0.74))
+                .frame(width: 46, height: 34)
+                .offset(y: 14)
+            Circle()
+                .fill(Color(red: 0.98, green: 0.90, blue: 0.81))
+                .frame(width: 34, height: 34)
+                .offset(y: -6)
+            Circle().fill(Color.black.opacity(0.75))
+                .frame(width: 3.5, height: 3.5).offset(x: -7, y: -8)
+            Circle().fill(Color.black.opacity(0.75))
+                .frame(width: 3.5, height: 3.5).offset(x: 7, y: -8)
+            Circle()
+                .trim(from: 0.15, to: 0.42)
+                .stroke(Color.black.opacity(0.6),
+                        style: StrokeStyle(lineWidth: 1.6,
+                                           lineCap: .round))
+                .frame(width: 13, height: 13)
+                .rotationEffect(.degrees(90))
+                .offset(y: -4)
+        }
+        .frame(width: 56, height: 56)
+        .background(Color.white, in: Circle())
+        .shadow(color: Color.black.opacity(0.08), radius: 8, y: 2)
+        .accessibilityLabel("شيخ")
+    }
+}
+
 private struct ConversationView: View {
     @ObservedObject var model: AppModel
     @State private var input = ""
 
     var body: some View {
         VStack(spacing: 0) {
+            header
             ScrollViewReader { proxy in
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 14) {
+                    LazyVStack(alignment: .leading, spacing: 18) {
                         ForEach(model.messages) { message in
                             bubble(message)
                                 .id(message.id)
@@ -492,9 +528,10 @@ private struct ConversationView: View {
                         SheikhActivityView(model: model)
                             .id("activity")
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 14)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 16)
+                    .frame(maxWidth: 860, alignment: .leading)
+                    .frame(maxWidth: .infinity)
                 }
                 .onChange(of: model.messages.count) { _, _ in
                     if let last = model.messages.last {
@@ -524,68 +561,133 @@ private struct ConversationView: View {
             }
             loadingBanner
             callPanel
-            callButtons
-            SheikhTextField(model: model, placeholder: "اسأل شيخ من كتبك أو أمره…",
-                            text: $input, vertical: true, onSearchBooks: send,
+            // حقل «مراسلة» بيضاوي واحد أسفل الوسط فيه + وميكروفون،
+            // وكيبورد CivilBoard كامل العرض يظهر فقط عند لمس الحقل.
+            SheikhTextField(model: model, placeholder: "مراسلة",
+                            text: $input, vertical: true, pill: true,
+                            onSearchBooks: send,
                             onSubmit: send, sendDisabled: model.isAnswering)
-                .padding(.top, 8)
-                .padding(.bottom, 10)
+                .padding(.top, 6)
+                .padding(.bottom, model.activeKeyboardID == nil ? 14 : 0)
         }
-        .background(Color(white: 0.985))
+        .background(Color.white)
         .environment(\.colorScheme, .light)
-        .navigationTitle("شيخ")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItemGroup(placement: .navigationBarLeading) {
-                Button {
-                    Task { await model.perform(.openLibrary) }
-                } label: {
-                    Label("المكتبة", systemImage: "books.vertical")
+        .toolbar(.hidden, for: .navigationBar)
+    }
+
+    /// أعلى الوسط صورة شيخ واسمه، «اتصال» أعلى اليسار، وزر
+    /// محادثة جديدة أعلى اليمين. لا أشرطة ولا أزرار مزدحمة؛
+    /// المكتبة والإعدادات داخل + في حقل المراسلة.
+    private var header: some View {
+        ZStack {
+            HStack(spacing: 10) {
+                if !model.path.isEmpty {
+                    Button {
+                        Task { await model.perform(.back) }
+                    } label: {
+                        Image(systemName: "chevron.forward")
+                            .font(.body.bold())
+                            .frame(width: 40, height: 40)
+                            .background(Color.white, in: Circle())
+                            .shadow(color: Color.black.opacity(0.08),
+                                    radius: 8, y: 2)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("رجوع")
                 }
                 Button {
-                    Task { await model.perform(.openWeb) }
+                    input = ""
+                    model.newConversation()
                 } label: {
-                    Label("الويب", systemImage: "globe")
+                    HStack(spacing: 6) {
+                        Text("محادثة جديدة")
+                        Image(systemName: "square.and.pencil")
+                    }
+                    .font(.callout)
+                    .foregroundStyle(.black)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 9)
+                    .background(Color.white, in: Capsule())
+                    .shadow(color: Color.black.opacity(0.08),
+                            radius: 8, y: 2)
                 }
-                Button {
-                    Task { await model.perform(.openSettings) }
-                } label: {
-                    Label("الإعدادات", systemImage: "gearshape")
-                }
-            }
-            ToolbarItem(placement: .navigationBarTrailing) {
+                .buttonStyle(.plain)
+                Spacer(minLength: 0)
                 if model.voice.isLiveCall {
-                    Button(role: .destructive) {
+                    Button {
                         model.voice.endLiveCall()
                     } label: {
-                        Label("أنهِ الاتصال", systemImage: "phone.down.fill")
+                        HStack(spacing: 6) {
+                            Text("أنهِ الاتصال")
+                            Image(systemName: "phone.down.fill")
+                        }
+                        .font(.callout.bold())
+                        .foregroundStyle(.red)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 9)
+                        .background(Color.white, in: Capsule())
+                        .shadow(color: Color.black.opacity(0.08),
+                                radius: 8, y: 2)
                     }
+                    .buttonStyle(.plain)
                 } else {
                     Button {
                         model.voice.startLiveCall()
                     } label: {
-                        Label("اتصال", systemImage: "phone.fill")
+                        HStack(spacing: 6) {
+                            Text("اتصال")
+                            Image(systemName: "phone.fill")
+                        }
+                        .font(.callout)
+                        .foregroundStyle(.black)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 9)
+                        .background(Color.white, in: Capsule())
+                        .shadow(color: Color.black.opacity(0.08),
+                                radius: 8, y: 2)
                     }
-                    .disabled(model.voice.state == .thinking || model.voice.isListening)
+                    .buttonStyle(.plain)
+                    .disabled(model.voice.state == .thinking
+                              || model.voice.isListening)
                 }
             }
+            VStack(spacing: 2) {
+                SheikhAvatar()
+                Text("شيخ")
+                    .font(.callout.bold())
+                    .foregroundStyle(.black)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 2)
+                    .background(Color.white, in: Capsule())
+                    .shadow(color: Color.black.opacity(0.06),
+                            radius: 6, y: 1)
+            }
         }
+        .padding(.horizontal, 16)
+        .padding(.top, 10)
+        .padding(.bottom, 4)
     }
 
-    /// حالة تحميل القرآن والكتب شريط صغير فوق المرسِل: لا يحجب
-    /// المحادثة ولا الكيبورد ولا الصوت، والفشل بخطأ وزر إعادة.
+    /// حالة تحميل القرآن والكتب سطر صغير هادئ فوق المراسلة:
+    /// لا يحجب المحادثة، والفشل بخطأ وزر إعادة.
     @ViewBuilder
     private var loadingBanner: some View {
         let busyBooks = Catalog.books.filter {
             model.store.busy.contains($0.id)
         }
-        if !model.quran.isReady || !busyBooks.isEmpty {
+        let downloading: Bool = {
+            if case .downloading = model.quran.state { return true }
+            return false
+        }()
+        let failed: Bool = {
+            if case .failed = model.quran.state { return true }
+            return false
+        }()
+        if downloading || failed || !busyBooks.isEmpty {
             HStack(spacing: 8) {
-                if case .downloading = model.quran.state {
-                    ProgressView()
-                }
+                if downloading { ProgressView() }
                 VStack(alignment: .leading, spacing: 2) {
-                    if !model.quran.isReady {
+                    if downloading || failed {
                         Text(model.quran.statusText)
                     }
                     ForEach(busyBooks) { book in
@@ -594,37 +696,45 @@ private struct ConversationView: View {
                     }
                 }
                 .font(.caption)
-                Spacer(minLength: 0)
-                if case .failed = model.quran.state {
+                .foregroundStyle(.secondary)
+                if failed {
                     Button("أعد تنزيل القرآن") {
                         Task { await model.quran.retry() }
                     }
                     .font(.caption.bold())
                 }
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 8)
-            .background(Color(white: 0.94),
-                        in: RoundedRectangle(cornerRadius: 14))
-            .padding(.horizontal, 12)
-            .padding(.top, 6)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 4)
         }
     }
 
-    /// حالة المكالمة ونص كلام شيخ وكلام المستخدم وخطأ الصوت، كلها ظاهرة
-    /// في مكان المكالمة فلا صمت غامض.
+    /// حالة المكالمة ونص الكلام والخطأ، بطاقة بيضاء هادئة فقط
+    /// أثناء المكالمة أو الاستماع أو النطق أو الخطأ.
     @ViewBuilder
     private var callPanel: some View {
         if model.voice.isLiveCall || model.voice.isListening
             || model.voice.isSpeaking || model.voice.errorMessage != nil {
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 6) {
                 if model.voice.isLiveCall || model.voice.isListening
                     || model.voice.isSpeaking {
                     HStack(spacing: 8) {
                         Image(systemName: model.voice.isListening ? "ear"
                               : model.voice.isSpeaking ? "speaker.wave.2" : "phone")
                         Text(model.voice.statusText).bold()
+                        Spacer(minLength: 0)
+                        if model.voice.isSpeaking {
+                            Button("قاطع") { model.voice.stopSpeaking() }
+                        }
+                        if model.voice.isLiveCall {
+                            Button("أنهِ", role: .destructive) {
+                                model.voice.endLiveCall()
+                            }
+                        } else if model.voice.isListening {
+                            Button("انتهيت") { model.voice.stopListening() }
+                        }
                     }
+                    .font(.callout)
                 }
                 if model.voice.isSpeaking, !model.voice.spokenText.isEmpty {
                     Text(model.voice.spokenText).lineLimit(4)
@@ -640,107 +750,143 @@ private struct ConversationView: View {
                 }
             }
             .font(.callout)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 14)
+            .frame(maxWidth: 820, alignment: .leading)
+            .padding(.horizontal, 16)
             .padding(.vertical, 10)
-            .background(Color(white: 0.94),
-                        in: RoundedRectangle(cornerRadius: 16))
-            .padding(.horizontal, 12)
+            .background(Color(white: 0.97),
+                        in: RoundedRectangle(cornerRadius: 18))
+            .overlay(RoundedRectangle(cornerRadius: 18)
+                .stroke(Color.black.opacity(0.06), lineWidth: 1))
+            .padding(.horizontal, 16)
             .padding(.top, 6)
         }
-    }
-
-    private var callButtons: some View {
-        HStack(spacing: 10) {
-            if model.voice.isLiveCall {
-                Button("أنهِ المكالمة", role: .destructive) { model.voice.endLiveCall() }
-            } else {
-                Button("ابدأ المكالمة الحية") { model.voice.startLiveCall() }
-                    .disabled(model.voice.state == .thinking || model.voice.isListening)
-                Button(model.voice.isListening ? "أنهِ الكلام" : "تكلّم مرة") {
-                    if model.voice.isListening { model.voice.stopListening() }
-                    else { model.voice.startListening() }
-                }
-            }
-            Button("قاطع النطق") { model.voice.stopSpeaking() }
-                .disabled(!model.voice.isSpeaking)
-            Spacer(minLength: 0)
-        }
-        .buttonStyle(.borderedProminent)
-        .font(.callout)
-        .padding(.horizontal, 12)
-        .padding(.top, 8)
     }
 
     private func send() {
         let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, !model.isAnswering else { return }
         input = ""
+        model.activeKeyboardID = nil
         Task { await model.handle(text) }
     }
 
+    /// رسائل كاللقطة المطلوبة: شيخ رمادية فاتحة إلى يمين
+    /// الشاشة، والمستخدم زرقاء فاتحة إلى يسارها، بنص عربي
+    /// كبير وحواف مستديرة. الأدلة بطاقات بيضاء داخل فقاعة شيخ.
+    @ViewBuilder
     private func bubble(_ message: ChatMessage) -> some View {
-        HStack(alignment: .top, spacing: 0) {
-            if message.isUser { Spacer(minLength: 60) }
-            VStack(alignment: .leading, spacing: 8) {
+        if message.isUser {
+            HStack {
+                Spacer(minLength: 90)
                 Text(message.text)
+                    .font(.title3)
                     .foregroundStyle(.black)
                     .multilineTextAlignment(.leading)
                     .textSelection(.enabled)
-                ForEach(message.passages) { passage in
-                    passageButton(passage)
-                }
-                if !message.externalRecords.isEmpty {
-                    Text("مصادر خارجية — وقائع فقط، ليست دليلاً دينياً:")
-                        .font(.headline).foregroundStyle(.blue)
-                    ForEach(message.externalRecords) { record in
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(record.title).bold().foregroundStyle(.black)
-                            if !record.snippet.isEmpty {
-                                Text(record.snippet).font(.callout).foregroundStyle(.black)
-                            }
-                            Text("\(record.sourceLabel) — \(record.fetchedAt.formatted(date: .abbreviated, time: .shortened))")
-                                .font(.caption).foregroundStyle(.secondary)
-                            if let url = record.url {
-                                HStack {
-                                    if let videoID = SheikhYouTube.videoID(
-                                        from: record.urlString) {
-                                        Button("شغّل بالمشغل الرسمي هنا") {
-                                            model.playingVideoID = videoID
-                                            model.playingVideoTitle = record.title
-                                        }
-                                    }
-                                    Button("اعرض في شاشة الويب") {
-                                        model.external.openBrowser(url)
-                                        Task { await model.perform(.openWeb) }
-                                    }
-                                    Link("افتح المصدر", destination: url)
-                                }
-                                .font(.callout)
-                            }
-                        }
-                        .padding(10)
-                        .background(Color.white.opacity(0.75),
-                                    in: RoundedRectangle(cornerRadius: 14))
-                    }
-                }
-                if !message.hostilePassages.isEmpty {
-                    Text("تحذير: وُجدت نصوص في الخانة المعادية، لا تُعتمد دليلاً.")
-                        .font(.headline).foregroundStyle(.red)
-                    ForEach(message.hostilePassages) { passage in
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 12)
+                    .background(Color(red: 0.78, green: 0.87, blue: 0.98),
+                                in: RoundedRectangle(cornerRadius: 24))
+            }
+        } else {
+            HStack(alignment: .top) {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text(message.text)
+                        .font(.title3)
+                        .foregroundStyle(.black)
+                        .multilineTextAlignment(.leading)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    ForEach(message.passages) { passage in
                         passageButton(passage)
                     }
+                    if !message.morePassages.isEmpty {
+                        DisclosureGroup(
+                            "المزيد من الأدلة (\(message.morePassages.count))") {
+                            VStack(alignment: .leading, spacing: 10) {
+                                ForEach(message.morePassages) { passage in
+                                    passageButton(passage)
+                                }
+                            }
+                            .padding(.top, 8)
+                        }
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                    }
+                    if !message.externalRecords.isEmpty {
+                        ForEach(Array(message.externalRecords.prefix(3))) { record in
+                            recordRow(record)
+                        }
+                        if message.externalRecords.count > 3 {
+                            DisclosureGroup(
+                                "بقية المصادر (\(message.externalRecords.count - 3))") {
+                                VStack(alignment: .leading, spacing: 10) {
+                                    ForEach(Array(message.externalRecords.dropFirst(3))) { record in
+                                        recordRow(record)
+                                    }
+                                }
+                                .padding(.top, 8)
+                            }
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                        }
+                    }
+                    if !message.hostilePassages.isEmpty {
+                        DisclosureGroup(
+                            "تحذير: نصوص في الخانة المعادية لا تُعتمد دليلاً") {
+                            VStack(alignment: .leading, spacing: 10) {
+                                ForEach(message.hostilePassages) { passage in
+                                    passageButton(passage)
+                                }
+                            }
+                            .padding(.top, 8)
+                        }
+                        .font(.callout)
+                        .foregroundStyle(.red)
+                    }
                 }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 14)
+                .background(Color(white: 0.93),
+                            in: RoundedRectangle(cornerRadius: 24))
+                Spacer(minLength: 70)
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
-            .background(message.isUser
-                        ? Color(red: 0.78, green: 0.87, blue: 0.98)
-                        : Color(white: 0.93),
-                        in: RoundedRectangle(cornerRadius: 22))
-            .frame(maxWidth: 720, alignment: message.isUser ? .trailing : .leading)
-            if !message.isUser { Spacer(minLength: 60) }
         }
+    }
+
+    private func recordRow(_ record: ExternalRecord) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(record.title).bold().foregroundStyle(.black)
+            if !record.snippet.isEmpty {
+                Text(String(record.snippet.prefix(420)))
+                    .font(.callout).foregroundStyle(.black)
+            }
+            Text("\(record.sourceLabel) — \(record.fetchedAt.formatted(date: .abbreviated, time: .shortened))")
+                .font(.caption).foregroundStyle(.secondary)
+            if let url = record.url {
+                HStack(spacing: 14) {
+                    if let videoID = SheikhYouTube.videoID(
+                        from: record.urlString) {
+                        Button("شغّل هنا") {
+                            model.playingVideoID = videoID
+                            model.playingVideoTitle = record.title
+                        }
+                    }
+                    Button("اعرض في شاشة الويب") {
+                        model.external.openBrowser(url)
+                        Task { await model.perform(.openWeb) }
+                    }
+                    Link("افتح المصدر", destination: url)
+                }
+                .font(.callout)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(12)
+        .background(Color(white: 0.97),
+                    in: RoundedRectangle(cornerRadius: 16))
+        .overlay(RoundedRectangle(cornerRadius: 16)
+            .stroke(Color.black.opacity(0.06), lineWidth: 1))
     }
 
     private func passageButton(_ passage: DisplayPassage) -> some View {
@@ -756,31 +902,35 @@ private struct ConversationView: View {
                 } else if passage.provisional {
                     Text("نص رقمي مؤقت غير مدقق").font(.caption2).foregroundStyle(.orange)
                 }
-                Text(passage.text).foregroundStyle(.black)
+                // اقتباس قصير حرفي في المحادثة دائماً، والنص
+                // الكامل خلف فتح المقطع.
+                Text(SheikhDirectAnswer.excerpted(
+                    passage, subjectForms: [],
+                    verdictPhrase: nil).text)
+                    .foregroundStyle(.black)
                     .multilineTextAlignment(.leading)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(10)
-            .background(Color.white.opacity(0.75),
-                        in: RoundedRectangle(cornerRadius: 14))
+            .padding(12)
+            .background(Color.white,
+                        in: RoundedRectangle(cornerRadius: 16))
         }
         .buttonStyle(.plain)
     }
 }
 
-/// حقل كتابة بكيبورد CivilBoard المكتمل كما هو (Keyboard.swift)، حوله شريط
-/// «البيان»: زر إملاء صوتي كبير ورموز دينية وبحث الكتب، دون إعادة ترتيب
-/// مفاتيحه. الحقل عرض قابل للمس فقط، ليس TextField، فلا تستدعي لوحة نظام
-/// iPad أبداً؛ كيبورد واحد فقط في التطبيق كله عبر activeKeyboardID، وفتحه
-/// ينهي أي تحرير جارٍ. Enter وزر الإرسال الكبير بجانب الحقل يرسلان النص
-/// غير الفارغ في مواضع الإرسال. شريط التنسيق والجدول مخفيان لأن مواضع
-/// الكتابة هنا نص عادي لا صفحة منسقة، فلا يُدّعى عملهما. الإملاء داخل
-/// الجهاز فقط، ويتوقف أثناء المكالمة الحية أو استماع شيخ أو نطقه.
+/// حقل كتابة بكيبورد CivilBoard المكتمل كما هو (Keyboard.swift).
+/// في المحادثة حقل «مراسلة» بيضاوي واحد فيه + وميكروفون كالصورة
+/// المطلوبة، والمكتبة والإعدادات والويب وإضافة PDF داخل +،
+/// والكيبورد كامل العرض يظهر فقط عند لمس الحقل فلا كيبورد ظاهر
+/// عند الفتح ولا لوحة نظام أبداً. الحقل عرض قابل للمس فقط، ليس
+/// TextField. كيبورد واحد في التطبيق كله عبر activeKeyboardID.
 struct SheikhTextField: View {
     @ObservedObject var model: AppModel
     let placeholder: String
     @Binding var text: String
     var vertical = false
+    var pill = false
     var showsReligiousStrip = true
     var onSearchBooks: (() -> Void)? = nil
     var onSubmit: (() -> Void)? = nil
@@ -798,51 +948,15 @@ struct SheikhTextField: View {
 
     var body: some View {
         VStack(alignment: .center, spacing: 6) {
-            HStack(alignment: .bottom, spacing: 8) {
-                if let onSubmit {
-                    Button { onSubmit() } label: {
-                        Image(systemName: "arrow.up")
-                            .font(.title3.bold())
-                            .foregroundStyle(.white)
-                            .frame(width: 48, height: 48)
-                            .background(canSend ? Color.blue : Color.gray.opacity(0.45),
-                                        in: Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(!canSend)
-                    .accessibilityLabel("أرسل")
-                }
-                Button { openKeyboard() } label: {
-                    HStack(alignment: .bottom, spacing: 6) {
-                        Text(text.isEmpty ? placeholder
-                             : text + (keyboardShown ? " ▏" : ""))
-                            .font(.body)
-                            .foregroundStyle(text.isEmpty ? Color.secondary : Color.primary)
-                            .multilineTextAlignment(.leading)
-                            .lineLimit(vertical ? 4 : 1)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        Image(systemName: keyboardShown
-                              ? "keyboard.chevron.compact.down" : "keyboard")
-                            .font(.title3)
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 12)
-                    .frame(minHeight: 48)
-                    .background(Color.white, in: RoundedRectangle(cornerRadius: 24))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 24)
-                            .stroke(keyboardShown ? Color.blue.opacity(0.6)
-                                    : Color.gray.opacity(0.35), lineWidth: 1)
-                    )
-                    .contentShape(RoundedRectangle(cornerRadius: 24))
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(placeholder)
+            if pill {
+                pillComposer
+            } else {
+                plainComposer
             }
-            .padding(.horizontal, 12)
             if keyboardShown {
-                if showsReligiousStrip { religiousStrip.padding(.horizontal, 12) }
+                if showsReligiousStrip && !pill {
+                    religiousStrip.padding(.horizontal, 12)
+                }
                 GlobalKeyboardView(text: $text, title: placeholder, usesBindingOnly: true,
                                    showsFormatBar: false, dictationEnabled: dictationEnabled,
                                    onSubmit: onSubmit) {
@@ -852,6 +966,124 @@ struct SheikhTextField: View {
                 .layoutPriority(2)
             }
         }
+    }
+
+    /// حقل المراسلة البيضاوي: + يميناً، «مراسلة» في الوسط،
+    /// ميكروفون يساراً يصير زر إرسال عند الكتابة.
+    private var pillComposer: some View {
+        HStack(spacing: 10) {
+            Menu {
+                Button {
+                    Task { await model.perform(.openLibrary) }
+                } label: { Label("المكتبة", systemImage: "books.vertical") }
+                Button {
+                    Task { await model.perform(.openSettings) }
+                } label: { Label("الإعدادات", systemImage: "gearshape") }
+                Button {
+                    Task { await model.perform(.openWeb) }
+                } label: { Label("الويب للوقائع", systemImage: "globe") }
+                Button {
+                    Task { await model.perform(.requestImport(.trusted)) }
+                } label: { Label("إضافة كتاب معتمد PDF", systemImage: "doc.badge.plus") }
+                Button {
+                    Task { await model.perform(.requestImport(.hostile)) }
+                } label: { Label("إرفاق كتاب معادٍ PDF", systemImage: "exclamationmark.shield") }
+            } label: {
+                Image(systemName: "plus")
+                    .font(.title3)
+                    .foregroundStyle(.black)
+                    .frame(width: 36, height: 36)
+            }
+            .accessibilityLabel("المكتبة والإعدادات والإضافة")
+
+            Button { openKeyboard() } label: {
+                Text(text.isEmpty ? placeholder
+                     : text + (keyboardShown ? " ▏" : ""))
+                    .font(.body)
+                    .foregroundStyle(text.isEmpty ? Color.secondary : Color.black)
+                    .multilineTextAlignment(.leading)
+                    .lineLimit(vertical ? 4 : 1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(placeholder)
+
+            if canSend, let onSubmit {
+                Button { onSubmit() } label: {
+                    Image(systemName: "arrow.up")
+                        .font(.body.bold())
+                        .foregroundStyle(.white)
+                        .frame(width: 36, height: 36)
+                        .background(Color.black, in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("أرسل")
+            } else {
+                Button { startDictation() } label: {
+                    Image(systemName: "mic")
+                        .font(.title3)
+                        .foregroundStyle(dictationEnabled ? Color.black : Color.gray)
+                        .frame(width: 36, height: 36)
+                }
+                .buttonStyle(.plain)
+                .disabled(!dictationEnabled)
+                .accessibilityLabel("إملاء صوتي")
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(Color.white, in: Capsule())
+        .overlay(Capsule().stroke(Color.black.opacity(0.08), lineWidth: 1))
+        .shadow(color: Color.black.opacity(0.08), radius: 12, y: 3)
+        .frame(maxWidth: 1100)
+        .padding(.horizontal, 16)
+    }
+
+    private var plainComposer: some View {
+        HStack(alignment: .bottom, spacing: 8) {
+            if let onSubmit {
+                Button { onSubmit() } label: {
+                    Image(systemName: "arrow.up")
+                        .font(.title3.bold())
+                        .foregroundStyle(.white)
+                        .frame(width: 48, height: 48)
+                        .background(canSend ? Color.black : Color.gray.opacity(0.45),
+                                    in: Circle())
+                }
+                .buttonStyle(.plain)
+                .disabled(!canSend)
+                .accessibilityLabel("أرسل")
+            }
+            Button { openKeyboard() } label: {
+                HStack(alignment: .bottom, spacing: 6) {
+                    Text(text.isEmpty ? placeholder
+                         : text + (keyboardShown ? " ▏" : ""))
+                        .font(.body)
+                        .foregroundStyle(text.isEmpty ? Color.secondary : Color.primary)
+                        .multilineTextAlignment(.leading)
+                        .lineLimit(vertical ? 4 : 1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Image(systemName: keyboardShown
+                          ? "keyboard.chevron.compact.down" : "keyboard")
+                        .font(.title3)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+                .frame(minHeight: 48)
+                .background(Color.white, in: RoundedRectangle(cornerRadius: 24))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 24)
+                        .stroke(keyboardShown ? Color.black.opacity(0.35)
+                                : Color.gray.opacity(0.35), lineWidth: 1)
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 24))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(placeholder)
+        }
+        .padding(.horizontal, 12)
     }
 
     private func openKeyboard() {
@@ -865,6 +1097,17 @@ struct SheikhTextField: View {
         model.activeKeyboardID = placeholder
     }
 
+    /// الميكروفون في حقل المراسلة: يفتح الكيبورد ثم يبدأ إملاء
+    /// آبل داخل الجهاز في الحقل نفسه، فيراجع المستخدم ويرسل.
+    private func startDictation() {
+        if !keyboardShown { openKeyboard() }
+        let field = placeholder
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+            NotificationCenter.default.post(
+                name: .alBayanToggleDictation, object: field)
+        }
+    }
+
     private var religiousStrip: some View {
         HStack(spacing: 8) {
             Button {
@@ -876,7 +1119,7 @@ struct SheikhTextField: View {
                     .padding(.horizontal, 14)
                     .padding(.vertical, 10)
             }
-            .buttonStyle(.borderedProminent)
+            .buttonStyle(.bordered)
             .disabled(!dictationEnabled)
             ForEach(["﴿", "﴾", "ﷺ", "رضي الله عنه"], id: \.self) { symbol in
                 Button(symbol) {
