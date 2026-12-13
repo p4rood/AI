@@ -46,6 +46,108 @@ struct CatalogBook: Identifiable {
     var isBlocked: Bool { blockedReason != nil }
 }
 
+/// مجالات تنظيمية لخريطة التغطية: وصف للكتاب لا حكم من
+/// المبرمج، ووجود كتاب في مجال لا يعني كل المجال ولا كل الدين.
+enum LibraryDomain: String, CaseIterable {
+    case quran, hadith, creed, fiqh, sira, purification, sects
+    case language, afterlife
+
+    var title: String {
+        switch self {
+        case .quran: return "القرآن والتفسير"
+        case .hadith: return "الحديث وشرحه ومصطلحه"
+        case .creed: return "العقيدة والتوحيد"
+        case .fiqh: return "الفقه وأصوله وقواعده"
+        case .sira: return "السيرة والصحابة"
+        case .purification: return "التزكية والآداب"
+        case .sects: return "الفرق والردود"
+        case .language: return "اللغة والمعجم"
+        case .afterlife: return "الآخرة والقبر"
+        }
+    }
+}
+
+/// صف خريطة مجال واحد من حالة التثبيت الفعلية لا الكتالوج وحده:
+/// المحجوب والمحذوف صراحة لا يحسبان تغطية، وغير المثبت متاح
+/// يسمى باسمه حتى لا يدعى علم بكتاب لم ينزل بعد.
+struct LibraryCoverageRow: Equatable {
+    let domain: LibraryDomain
+    var installedTitles: [String] = []
+    var availableTitles: [String] = []
+    var blockedTitles: [String] = []
+    var deletedTitles: [String] = []
+}
+
+enum LibraryCoverage {
+    static func report(books: [CatalogBook],
+                       domains: [String: [LibraryDomain]],
+                       installed: Set<String>,
+                       explicitlyDeleted: Set<String>,
+                       quranReady: Bool) -> [LibraryCoverageRow] {
+        LibraryDomain.allCases.map { domain in
+            var row = LibraryCoverageRow(domain: domain)
+            for book in books
+            where (domains[book.id] ?? []).contains(domain) {
+                if book.isBlocked {
+                    row.blockedTitles.append(book.title)
+                } else if book.id == "quran-tanzil" {
+                    if quranReady {
+                        row.installedTitles.append(book.title)
+                    } else {
+                        row.availableTitles.append(book.title)
+                    }
+                } else if installed.contains(book.id) {
+                    row.installedTitles.append(book.title)
+                } else if explicitlyDeleted.contains(book.id) {
+                    row.deletedTitles.append(book.title)
+                } else {
+                    row.availableTitles.append(book.title)
+                }
+            }
+            return row
+        }
+    }
+
+    static func text(books: [CatalogBook],
+                     domains: [String: [LibraryDomain]],
+                     installed: Set<String>,
+                     explicitlyDeleted: Set<String>,
+                     quranReady: Bool,
+                     focus: LibraryDomain?) -> String {
+        let rows = report(books: books, domains: domains,
+                          installed: installed,
+                          explicitlyDeleted: explicitlyDeleted,
+                          quranReady: quranReady)
+            .filter { focus == nil || $0.domain == focus }
+        func names(_ titles: [String]) -> String {
+            let shown = titles.prefix(6).joined(separator: "، ")
+            return titles.count > 6
+                ? shown + "، و\(titles.count - 6) أخرى" : shown
+        }
+        var lines = ["خريطة مكتبتك الآن يا شيخ، من الكتب المثبتة فعلاً على جهازك لا من قائمة الكتالوج وحدها. النصوص مؤقتة غير مدققة وتنبيه كل كتاب في وصفه بالمكتبة، ووجود كتاب في مجال لا يعني كل المجال ولا أني عالم به:"]
+        for row in rows {
+            var line = "• \(row.domain.title): "
+            if row.installedTitles.isEmpty {
+                line += "لا كتاب مثبت فيه بعد"
+            } else {
+                line += "مثبت \(row.installedTitles.count) (\(names(row.installedTitles)))"
+            }
+            if !row.availableTitles.isEmpty {
+                line += "؛ متاح غير مثبت \(row.availableTitles.count) (\(names(row.availableTitles)))"
+            }
+            if !row.deletedTitles.isEmpty {
+                line += "؛ حذفته صراحة \(row.deletedTitles.count) فلا أحسبه تغطية"
+            }
+            if !row.blockedTitles.isEmpty {
+                line += "؛ محجوب \(row.blockedTitles.count) (\(names(row.blockedTitles)))"
+            }
+            lines.append(line + ".")
+        }
+        lines.append("ما لا كتاب مثبتاً فيه أقول فيه «لم أجده في مكتبتك» ولا أخترع، والحكم دائماً بنص الكتاب المثبت ومرجعه.")
+        return lines.joined(separator: "\n")
+    }
+}
+
 /// خطة مزامنة مكتبة واحدة: ما ينزّل الآن بترتيب الكتالوج،
 /// وما تخطي ولماذا. نقية قابلة للاختبار بلا شبكة.
 struct LibrarySyncPlan: Equatable {
@@ -938,6 +1040,10 @@ final class LibraryStore: ObservableObject {
             for form in group { formGroups[form, default: []].append(index) }
         }
         let forms = Array(formGroups.keys)
+        // مسح مفردات فهرس كل كتاب من الـ66: مرشّح بأول حرفين
+        // من النمط ثم تحقق wordMatches نفسه، بدل فحص كل صيغة
+        // على كل كلمة. النتائج والترتيب كما كانا حرفياً.
+        let formMatcher = PrivateBrain.FormMatcher(forms: forms)
         // مداخل ذاكرة العلم المطلوبة من سؤال المستخدم نفسه:
         // موضوعاته وأحكامه ومراجع آياته وأحاديثه الصريحة.
         let normalizedQuery = QuranText.searchNormalized(query)
@@ -973,9 +1079,7 @@ final class LibraryStore: ObservableObject {
                 continue
             }
             if word.hasPrefix("__") { continue }
-            let matching = forms.filter {
-                PrivateBrain.wordMatches(word, form: $0)
-            }
+            let matching = formMatcher.matchingForms(in: word)
             guard !matching.isEmpty else { continue }
             for pair in line[line.index(after: tab)...].split(separator: ",") {
                 let parts = pair.split(separator: ":")

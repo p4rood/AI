@@ -222,7 +222,8 @@ enum SheikhDoctrineGuard {
               queries: ["اعبدوا الله ولا تشركوا به شيئا",
                         "فاعلم أنه لا إله إلا الله", "باب التوحيد"]),
         .init(id: "shirk", label: "الشرك",
-              keywords: ["شرك", "مشرك", "عباده غير الله", "دعاء غير الله"],
+              keywords: ["شرك", "مشرك", "مشركه", "عباده غير الله",
+                         "دعاء غير الله"],
               queries: ["إن الله لا يغفر أن يشرك به",
                         "ولا تشركوا به شيئا", "باب الشرك"]),
         .init(id: "quran", label: "القرآن",
@@ -245,9 +246,12 @@ enum SheikhDoctrineGuard {
               queries: ["أن تؤمن بالله وملائكته وكتبه ورسله",
                         "أركان الإيمان الستة"]),
         .init(id: "prayer", label: "الصلاة",
-              keywords: ["صلاه", "ترك الصلاه", "اقيموا الصلاه"],
-              queries: ["بين الرجل وبين الشرك والكفر ترك الصلاة",
-                        "وأقيموا الصلاة", "باب الصلاة"]),
+              keywords: ["صلاه", "صلوات", "ترك الصلاه", "اقيموا الصلاه",
+                         "ما اصلي", "لا يصلي"],
+              // حديث ترك الصلاة لا يجر لكل سؤال صلاة؛ يضاف
+              // بشرط الترك المثبت في leavingPrayer وحده.
+              queries: ["وأقيموا الصلاة", "باب الصلاة",
+                        "حافظوا على الصلوات"]),
         .init(id: "zakat", label: "الزكاة",
               keywords: ["زكاه", "نصاب", "صدقه المال"],
               queries: ["وآتوا الزكاة", "باب وجوب الزكاة",
@@ -261,25 +265,25 @@ enum SheikhDoctrineGuard {
               queries: ["ولله على الناس حج البيت", "باب الحج مناسك",
                         "الحج عرفة"]),
         .init(id: "murder", label: "قتل النفس",
-              keywords: ["قتل", "قاتل", "سفك الدم"],
+              keywords: ["قتل", "قاتل", "قاتله", "سفك الدم"],
               queries: ["ولا تقتلوا النفس التي حرم الله",
                         "باب تحريم القتل", "قتل المؤمن متعمدا"]),
         .init(id: "zina", label: "الزنا",
-              keywords: ["زنا", "زاني", "فاحشه"],
+              keywords: ["زنا", "زاني", "زانيه", "فاحشه"],
               queries: ["ولا تقربوا الزنى", "فاجلدوا كل واحد منهما مائة جلدة"]),
         .init(id: "theft", label: "السرقة",
               keywords: ["سرقه", "سارق", "سارقه"],
               queries: ["والسارق والسارقة فاقطعوا أيديهما",
                         "لا تقطع يد السارق إلا في ربع دينار"]),
         .init(id: "riba", label: "الربا",
-              keywords: ["ربا", "اكل الربا"],
+              keywords: ["ربا", "ربوي", "ربويه", "اكل الربا"],
               queries: ["أحل الله البيع وحرم الربا", "لعن الله آكل الربا"]),
         .init(id: "khamr", label: "الخمر والمسكر",
-              keywords: ["خمر", "مسكر", "سكر"],
+              keywords: ["خمر", "خمور", "مسكر", "مسكره"],
               queries: ["إنما الخمر والميسر رجس فاجتنبوه",
                         "كل مسكر خمر وكل خمر حرام"]),
         .init(id: "bidah", label: "البدعة",
-              keywords: ["بدعه", "محدثه", "ابتداع"],
+              keywords: ["بدعه", "بدع", "محدثه", "ابتداع", "مبتدع"],
               queries: ["كل بدعة ضلالة", "من أحدث في أمرنا هذا ما ليس منه"]),
         .init(id: "music", label: "الغناء والمعازف",
               keywords: ["غناء", "اغاني", "معازف", "موسيقي"],
@@ -290,11 +294,228 @@ enum SheikhDoctrineGuard {
               queries: ["أعفوا اللحى وقصوا الشوارب", "باب إعفاء اللحية"]),
     ]
 
+    /// مطابقة موضوع بكلمة كاملة بلواصقها لا باحتواء جزئي:
+    /// «الشركة» ليست شركاً و«الحجاب» ليس حجاً و«السكر» ليس
+    /// خمراً و«الصومال» ليس صوماً و«الرباط» ليس ربا و«المعرفة»
+    /// ليست عرفة و«الاستغناء» ليس غناء. اللواصق تنزع (والخمر،
+    /// بالربا) وضمير المضاف يبقى موضوعاً (صلاته، لحيته)،
+    /// وضمير لا ينزع من معرف بأل فلا تصير «الشركة» شركاً.
+    /// والموضوع المنفي أو المصحح عنه («مو قصدي الخمر، قصدي
+    /// الموسيقى/لا تتكلم عن الربا») لا يجر دليلاً، بينما نفي
+    /// الحكم عن الموضوع («ليس الخمر حراماً») يبقيه موضوعاً
+    /// يبحث عن دليله ليرد عليه.
+    static func topicClauses(_ text: String) -> [[String]] {
+        SheikhGuard.normalized(text)
+            .components(separatedBy: CharacterSet(
+                charactersIn: "،؛.؟?!…\n"))
+            .map { clause in
+                clause.components(
+                    separatedBy: CharacterSet.alphanumerics.inverted)
+                    .filter { !$0.isEmpty }
+            }
+            .filter { !$0.isEmpty }
+    }
+
+    static func topicWordForms(_ word: String) -> Set<String> {
+        // (الصيغة، معرفة بأل): الضمير ينزع من غير المعرفة فقط.
+        var bases: [(String, Bool)] = [(word, false)]
+        var frontier: [(String, Bool)] = [(word, false)]
+        let prefixes: [(String, Bool)] = [
+            ("وال", true), ("فال", true), ("بال", true),
+            ("كال", true), ("لل", true), ("ال", true),
+            ("و", false), ("ف", false), ("ب", false),
+            ("ل", false), ("ك", false),
+        ]
+        for _ in 0..<2 {
+            var next: [(String, Bool)] = []
+            for (base, definite) in frontier {
+                for (prefix, article) in prefixes
+                where base.hasPrefix(prefix) {
+                    let rest = String(base.dropFirst(prefix.count))
+                    let entry = (rest, definite || article)
+                    if rest.count >= 2,
+                       !bases.contains(where: { $0 == entry }) {
+                        bases.append(entry)
+                        next.append(entry)
+                    }
+                }
+            }
+            frontier = next
+        }
+        var forms = Set(bases.map { $0.0 })
+        let pronouns = ["هما", "كما", "ها", "هم", "هن", "كم",
+                        "كن", "نا", "ني", "ه", "ي", "ك"]
+        let plurals = ["وا", "ين", "ون", "ات", "ان"]
+        for (base, definite) in bases {
+            for suffix in plurals + (definite ? [] : pronouns)
+            where base.hasSuffix(suffix) {
+                let stem = String(base.dropLast(suffix.count))
+                guard stem.count >= 2 else { continue }
+                forms.insert(stem)
+                forms.insert(stem + "ه")
+                forms.insert(stem + "ي")
+                if stem.hasSuffix("ت") {
+                    forms.insert(String(stem.dropLast()) + "ه")
+                }
+            }
+        }
+        return forms
+    }
+
+    /// مواضع الكلمات المثبتة في جملة واحدة: ما بعد قصد منفي
+    /// أو كلام منهي عنه أو مستثنى بغير/بدون ليس موضوع السائل.
+    static func affirmedIndices(in clause: [String]) -> Set<Int> {
+        var affirmed = Set(clause.indices)
+        let negators: Set<String> = ["مو", "موش", "ما", "ليس",
+                                     "ليست", "لا", "لم", "لن"]
+        let intents: Set<String> = ["قصدي", "اقصد", "اعني"]
+        let markers = clause.indices.filter {
+            intents.contains(clause[$0])
+        }
+        for (order, marker) in markers.enumerated() {
+            let end = order + 1 < markers.count
+                ? markers[order + 1] : clause.count
+            let before = clause[max(0, marker - 2)..<marker]
+            if before.contains(where: { negators.contains($0) }) {
+                if marker + 1 < end {
+                    affirmed.subtract((marker + 1)..<end)
+                } else {
+                    affirmed.subtract(clause.indices)
+                }
+            } else if let contrast = (marker + 1..<end).first(where: {
+                ["مو", "ليس", "غير"].contains(clause[$0])
+                    && (clause.indices.contains($0 + 1)
+                        && clause[$0 + 1] != "بس")
+            }) {
+                affirmed.subtract((contrast + 1)..<end)
+            }
+        }
+        // «لا تتكلم عن الربا/لا أريد كلام عن الربا/مو عن الربا»:
+        // الموضوع بعد عن منهي عن الكلام فيه لا مطلوب.
+        let talk: Set<String> = ["تتكلم", "تكلم", "تحكي", "تحجي",
+                                 "تكلمني", "كلمني"]
+        for index in clause.indices where clause[index] == "عن" {
+            let before = Array(clause[..<index])
+            let negatedTalk = before.indices.contains { at in
+                talk.contains(before[at])
+                    && before[..<at].contains {
+                        negators.contains($0)
+                    }
+            }
+            let negatedWant = before.indices.contains { at in
+                before[at] == "اريد"
+                    && before[..<at].contains {
+                        negators.contains($0)
+                    }
+                    && before[(at + 1)...].contains {
+                        ["كلام", "حديث", "موضوع"].contains($0)
+                    }
+            }
+            let bareNot = before.last.map {
+                ["مو", "موش"].contains($0)
+            } ?? false
+            if negatedTalk || negatedWant || bareNot {
+                affirmed.subtract((index + 1)..<clause.count)
+            }
+        }
+        // «غير الخمر/بدون الخمر/ما أريد الخمر»: المستثنى وحده.
+        for index in clause.indices {
+            let word = clause[index]
+            let next = index + 1
+            guard next < clause.count else { continue }
+            if ["غير", "بدون", "بلا"].contains(word),
+               index == 0 || clause[index - 1] == "من"
+                || clause[index - 1] == "و" {
+                affirmed.remove(next)
+            }
+            if word == "اريد", index > 0,
+               negators.contains(clause[index - 1]),
+               clause[next] != "عن" {
+                affirmed.remove(next)
+            }
+        }
+        return affirmed
+    }
+
+    static func keyword(_ keyword: String,
+                        matchesForms forms: [Set<String>],
+                        affirmed: Set<Int>?) -> Bool {
+        let needle = SheikhGuard.normalized(keyword)
+            .components(
+                separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }
+        guard !needle.isEmpty, needle.count <= forms.count
+        else { return false }
+        for start in 0...(forms.count - needle.count) {
+            if let affirmed, !affirmed.contains(start) { continue }
+            var matched = true
+            for offset in needle.indices
+            where !forms[start + offset].contains(needle[offset]) {
+                matched = false
+                break
+            }
+            if matched { return true }
+        }
+        return false
+    }
+
+    /// هل الموضوع مثبت في السؤال نفسه، لا داخل كلمة أخرى
+    /// ولا منفياً أو مصححاً عنه؟
+    static func affirmedTopic(in question: String,
+                              keywords: [String]) -> Bool {
+        for clause in topicClauses(question) {
+            let forms = clause.map(topicWordForms)
+            let affirmed = affirmedIndices(in: clause)
+            if keywords.contains(where: {
+                keyword($0, matchesForms: forms, affirmed: affirmed)
+            }) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// ترك الصلاة مثبتاً: «ترك/تارك/أضاع الصلاة» أو «ما
+    /// يصلي»، لا «ما تركت/لا أترك الصلاة» فذاك نفي الترك.
+    static func leavingPrayer(in question: String) -> Bool {
+        let phrases = [["ما", "يصلي"], ["لا", "يصلي"],
+                       ["ما", "اصلي"], ["لا", "اصلي"],
+                       ["ماصلي"], ["مااصلي"]]
+        let leaving: Set<String> = ["ترك", "تارك", "يترك",
+                                    "تركت", "اضاع", "يضيع"]
+        let negators: Set<String> = ["مو", "موش", "ما", "لا",
+                                     "لم", "لن", "ليس"]
+        for clause in topicClauses(question) {
+            let forms = clause.map(topicWordForms)
+            let affirmed = affirmedIndices(in: clause)
+            for phrase in phrases
+            where keyword(phrase.joined(separator: " "),
+                          matchesForms: forms, affirmed: affirmed) {
+                return true
+            }
+            guard keyword("صلاه", matchesForms: forms,
+                          affirmed: affirmed)
+                || keyword("صلوات", matchesForms: forms,
+                           affirmed: affirmed)
+            else { continue }
+            for index in clause.indices
+            where affirmed.contains(index)
+                && !forms[index].isDisjoint(with: leaving) {
+                let before = clause[max(0, index - 2)..<index]
+                if !before.contains(where: {
+                    negators.contains($0)
+                }) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
     static func foundationTopics(inQuestion question: String)
         -> [FoundationTopic] {
-        let value = SheikhGuard.normalized(question)
-        return foundationTopics.filter { topic in
-            topic.keywords.contains { value.contains($0) }
+        foundationTopics.filter { topic in
+            affirmedTopic(in: question, keywords: topic.keywords)
         }
     }
 
@@ -303,14 +524,19 @@ enum SheikhDoctrineGuard {
     static func registry(from passages: [DisplayPassage])
         -> [FoundationEntry] {
         var entries: [FoundationEntry] = []
+        // كلمة كاملة في السجل أيضاً: مقطع عن «الشركة» أو
+        // «الحجاب» لا يسجل أصلاً في الشرك أو الحج. صيغ كلمات
+        // كل مقطع تحسب مرة واحدة لا لكل موضوع.
+        let trustedForms: [(DisplayPassage, [Set<String>])] =
+            passages.filter { $0.category == .trusted }.map {
+                ($0, topicClauses($0.heading + " " + $0.text)
+                    .flatMap { $0 }.map(topicWordForms))
+            }
         for topic in foundationTopics {
             var perTopic = 0
-            for passage in passages where passage.category == .trusted
-                && perTopic < 2 {
-                let haystack = SheikhGuard.normalized(
-                    passage.heading + " " + passage.text)
+            for (passage, forms) in trustedForms where perTopic < 2 {
                 guard topic.keywords.contains(where: {
-                    haystack.contains($0)
+                    keyword($0, matchesForms: forms, affirmed: nil)
                 }) else { continue }
                 let entry = FoundationEntry(
                     topicID: topic.id, topicLabel: topic.label,
