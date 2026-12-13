@@ -962,7 +962,7 @@ enum SheikhDoctrineGuard {
     static func groupQueries(topic: String) -> [String] {
         ["\(topic) الموقع الرسمي عقيدتنا منهجنا بيان رسمي",
          "\(topic) كتاب رسمي دستور نظام أساسي من نحن",
-         "\(topic) معتقدات ممارسات مصدر مستقل موثق",
+         "\(topic) دينه المعلن دينها معتقدات ممارسات مصدر مستقل موثق",
          "\(topic) ادعاء إشاعة تحقق مصدر",
          topic]
     }
@@ -1003,7 +1003,9 @@ enum SheikhDoctrineGuard {
         -> [GroupClaim] {
         let verbs = ["يعتقد", "يؤمن", "يدعو", "يرى", "يهدف", "هدفنا",
                      "يحرم", "يبيح", "يكفر", "يقاتل", "يؤيد", "يرفض",
-                     "عقيدتنا", "منهجنا", "نؤمن", "ندعو"]
+                     "عقيدتنا", "منهجنا", "نؤمن", "ندعو", "دينه", "دينها",
+                     "يعتنق", "اعتنق", "مسلم", "مسيحي", "يهودي",
+                     "ملحد", "بوذي", "هندوسي", "ديانته", "ديانتها"]
         var claims: [GroupClaim] = []
         var seen: Set<String> = []
         // الرسمي أولاً ثم المستقل، فلا تبدأ النسبة من خصم أو إشاعة.
@@ -1081,5 +1083,338 @@ enum SheikhDoctrineGuard {
             return "وافقت كتبك في هذه النقطة وحدها بحسب لفظ الدليل؛ \(ref)."
         }
         return "لم يثبت قياس هذه النقطة من لفظ السجلات الراجعة وحدها؛ أقربها \(ref)، فلا أجزم بوافقت ولا خالفت."
+    }
+}
+
+/// سياسة كيان طلبا 18:29 و18:33: منع بحث صريح محفوظ، ووصف
+/// مستخدم موسوم غير متحقق، وتعيين سؤال دين شخص، وتدقيق
+/// كلام التطبيق المولّد فقط. لا تقرأ ويباً ولا تصنع حكماً.
+enum SheikhEntityPolicy {
+    struct Block: Codable, Equatable {
+        var name: String
+        var descriptions: [String] = []
+        /// اختيارية عمداً: سجلات v1 القديمة بلا هذا المفتاح.
+        var aliases: [String]? = nil
+    }
+    struct BlockCommand: Equatable {
+        let name: String
+        let description: String
+    }
+    private static let key = "sheikhSearchBlocks.v1"
+
+    static func blocks() -> [Block] {
+        guard let data = UserDefaults.standard.data(forKey: key),
+              let saved = try? JSONDecoder().decode([Block].self, from: data)
+        else { return [] }
+        return saved
+    }
+    static func save(_ blocks: [Block]) {
+        if let data = try? JSONEncoder().encode(blocks) {
+            UserDefaults.standard.set(data, forKey: key)
+        }
+    }
+    static func clean(_ text: String) -> String {
+        text.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines
+            .union(CharacterSet(charactersIn: "؟?،.:؛«»\"'")))
+    }
+    static func blockCommand(_ text: String,
+                             lastTopic: String?) -> BlockCommand? {
+        let value = LibraryStore.normalized(text)
+        let pronouns = ["لا تبحث عنهم", "لا تبحث عليهم",
+                        "امنع البحث عنهم", "لا تدور عليهم"]
+        if pronouns.contains(where: { value.contains($0) }) {
+            guard let lastTopic, !clean(lastTopic).isEmpty else { return nil }
+            return BlockCommand(name: clean(lastTopic),
+                                description: description(in: text))
+        }
+        for marker in ["لا تبحث عن", "امنع البحث عن", "لا تدور على",
+                       "لا تبحث على"] {
+            guard let range = text.range(of: marker) else { continue }
+            var rest = clean(String(text[range.upperBound...]))
+            let described = description(in: text)
+            for cut in [" لأن", " لان", " صفاتهم", " صفاتها",
+                        " أعمالهم", " اعمالهم", "،", "؛"] {
+                if let r = rest.range(of: cut) {
+                    rest = clean(String(rest[..<r.lowerBound]))
+                }
+            }
+            return rest.isEmpty ? nil
+                : BlockCommand(name: rest, description: described)
+        }
+        return nil
+    }
+    static func description(in text: String) -> String {
+        for marker in ["صفاتهم", "صفاتها", "أعمالهم", "اعمالهم"] {
+            if let range = text.range(of: marker) {
+                return clean(String(text[range.upperBound...])
+                    .replacingOccurrences(of: ":", with: " "))
+            }
+        }
+        return ""
+    }
+    static func unblockName(_ text: String,
+                            lastTopic: String?) -> String? {
+        let value = LibraryStore.normalized(text)
+        guard ["الغ منع البحث", "اسمح بالبحث", "ارفع منع البحث"]
+            .contains(where: { value.contains($0) }) else { return nil }
+        if let range = text.range(of: "عن ") {
+            let name = clean(String(text[range.upperBound...]))
+            if !name.isEmpty, name != "هم" { return name }
+        }
+        return lastTopic.map(clean)
+    }
+    static func names(of block: Block) -> [String] {
+        [block.name] + (block.aliases ?? [])
+    }
+    static func matches(_ block: Block, name: String) -> Bool {
+        names(of: block).contains {
+            LibraryStore.normalized($0) == LibraryStore.normalized(name)
+        }
+    }
+    static func matchedBlock(in text: String,
+                             blocks: [Block]) -> Block? {
+        let value = " " + LibraryStore.normalized(text) + " "
+        return blocks.first { block in
+            names(of: block).contains {
+                let name = LibraryStore.normalized($0)
+                return name.count >= 3 && value.contains(name)
+            }
+        }
+    }
+    /// اسم بديل صريح يسجله المستخدم لكيان ممنوع أصلاً فقط؛
+    /// لا استنتاج أسماء من الويب ولا إنشاء منع جديد به.
+    static func aliasCommand(_ text: String, blocks: [Block],
+                             lastTopic: String?)
+        -> (target: String, alias: String)? {
+        let value = LibraryStore.normalized(text)
+        guard ["اسم اخر", "اسم بديل", "يسمون ايضا", "تسمي ايضا",
+               "يعرفون ايضا"].contains(where: { value.contains($0) })
+        else { return nil }
+        let target = matchedBlock(in: text, blocks: blocks)
+            ?? lastTopic.flatMap { topic in
+                blocks.first { matches($0, name: topic) }
+            }
+        guard let target else { return nil }
+        var alias = ""
+        if let colon = text.lastIndex(of: ":") {
+            alias = String(text[text.index(after: colon)...])
+        } else {
+            for marker in ["أيضاً", "ايضا", "أيضا", "هو", "هي"] {
+                if let range = text.range(of: marker,
+                                          options: .backwards) {
+                    alias = String(text[range.upperBound...])
+                    break
+                }
+            }
+        }
+        for cut in ["، صفاتهم", "، صفاتها", "؛", "\n"] {
+            if let range = alias.range(of: cut) {
+                alias = String(alias[..<range.lowerBound])
+            }
+        }
+        alias = clean(alias)
+        guard alias.count >= 3, !matches(target, name: alias)
+        else { return nil }
+        return (target.name, alias)
+    }
+    static func isBlocked(_ text: String) -> Bool {
+        matchedBlock(in: text, blocks: blocks()) != nil
+    }
+    static func personReligionName(_ text: String) -> String? {
+        let value = LibraryStore.normalized(text)
+        let asks = ["مسلم ام كافر", "مسلم لو كافر", "كافر ام مسلم",
+                    "ما دين", "شنو دين", "دينه ومعتقداته",
+                    "دينها ومعتقداتها", "هل هو مسلم", "هل هي مسلمه"]
+        guard asks.contains(where: { value.contains($0) }) else { return nil }
+        var name = text
+        for marker in ["هل", "ما دين", "شنو دين", "مسلم أم كافر",
+                       "مسلم ام كافر", "مسلم لو كافر",
+                       "كافر أم مسلم", "كافر ام مسلم",
+                       "ومعتقداته", "ومعتقداتها", "دينه", "دينها",
+                       "هو مسلم", "هي مسلمة", "يا شيخ"] {
+            name = name.replacingOccurrences(of: marker, with: " ")
+        }
+        name = clean(name)
+        return name.count >= 3 ? name : nil
+    }
+    static func traits(_ description: String) -> [String] {
+        var text = description
+        for separator in ["؛", ".", "\n", " كذلك "] {
+            text = text.replacingOccurrences(of: separator, with: "،")
+        }
+        return text.split(separator: "،").map { clean(String($0)) }
+            .filter { $0.count >= 3 }
+    }
+    static func killingNote(trait: String, hasEvidence: Bool) -> String? {
+        let value = LibraryStore.normalized(trait)
+        guard ["قتل", "قصاص", "حدود", "قتال", "يقاتل", "دفع الصائل"]
+            .contains(where: { value.contains($0) }) else { return nil }
+        if !hasEvidence {
+            return "لم أجده في مكتبتك لهذه الصورة، فلا أجزم فيها."
+        }
+        return "إن كان كما وصفت واستوفى الشروط التي في السجلات المرفقة من نوع القتل والسلطة أو القضاء حيث يشترطان والبينة والعفو أو الدية أو الاستتابة حيث تثبت وقيود القتال ومن لا يقتل، فهو حق وتطبيق شرع وأمدح إقامة الحق بالدليل؛ ووصفك وحده لا يثبت استيفاءها، والقتل بغير حق مذموم بالدليل. لا تحريض على معين ولا تعليم تنفيذ."
+    }
+
+    /// جواب دين معلن منظم: التباس بسنوات ميلاد متعددة أو
+    /// صفحة تمييز، ثم نسبة صريحة مسماة رسمية أو ادعاءان من
+    /// مصدرين مستقلين. «رسمي» وحده لا ينسب قولاً غير مسمى
+    /// إلى الشخص، والاسم الأول وحده لا يعيّن صاحب اسم مركب،
+    /// والنفي وادعاء الخصم والدين السابق لا تصير ديناً حالياً.
+    /// لا استنتاج من اسم أو بلد، ولا تكفير معين من مقتطف.
+    static func declaredReligionLine(
+        name: String,
+        claims: [(text: String, official: Bool, source: String)],
+        titles: [String]
+    ) -> String {
+        let all = (titles + claims.map { $0.text })
+            .map { LibraryStore.normalized($0) }
+        var birthYears: Set<String> = []
+        for value in all {
+            for marker in ["ولد عام ", "ولدت عام ", "مواليد ",
+                           "ميلاده ", "ميلادها "] {
+                if let range = value.range(of: marker) {
+                    let year = String(value[range.upperBound...]
+                        .prefix { $0.isNumber })
+                    if year.count == 4 { birthYears.insert(year) }
+                }
+            }
+        }
+        if birthYears.count > 1 || all.contains(where: {
+            $0.contains("قد تشير الي") || $0.contains("عده اشخاص")
+                || $0.contains("disambiguation")
+        }) {
+            return "الجواب المباشر: لم يثبت أي شخص تقصد؛ ظهر التباس مرشحين، فحدّد البلد أو سنة الميلاد أو العمل، ولن أختار الأشهر ولا أحكم على معين."
+        }
+        let nameTokens = LibraryStore.normalized(name)
+            .split(separator: " ").map(String.init)
+            .filter { $0.count >= 3 && $0 != "بن" }
+        let labels: [(String, [String])] = [
+            ("الإسلام", ["انا مسلم", "انا مسلمه", "دينه الاسلام",
+                          "دينها الاسلام", "ديانته الاسلام",
+                          "ديانتها الاسلام", "يعتنق الاسلام",
+                          "تعتنق الاسلام", "اعتنق الاسلام",
+                          "اعتنقت الاسلام", "مسلم الديانه",
+                          "مسلمه الديانه"]),
+            ("المسيحية", ["انا مسيحي", "انا مسيحيه", "دينه المسيحيه",
+                           "دينها المسيحيه", "يعتنق المسيحيه",
+                           "تعتنق المسيحيه", "مسيحي الديانه",
+                           "مسيحيه الديانه"]),
+            ("اليهودية", ["انا يهودي", "انا يهوديه", "دينه اليهوديه",
+                           "دينها اليهوديه", "يعتنق اليهوديه",
+                           "تعتنق اليهوديه", "يهودي الديانه",
+                           "يهوديه الديانه"]),
+            ("الإلحاد", ["انا ملحد", "انا ملحده", "يعلن الحاده",
+                          "تعلن الحادها", "دينه الالحاد",
+                          "دينها الالحاد", "ملحد معلن",
+                          "ملحده معلنه"]),
+            ("البوذية", ["دينه البوذيه", "دينها البوذيه",
+                          "يعتنق البوذيه", "تعتنق البوذيه"]),
+            ("الهندوسية", ["دينه الهندوسيه", "دينها الهندوسيه",
+                            "يعتنق الهندوسيه", "تعتنق الهندوسيه"])]
+        // نسبة نظيفة واحدة على الأقل: اسم معيّن بكلمات كاملة،
+        // وعلامة دين بكلمات كاملة لا يسبقها نفي أو زعم خصم
+        // بلا فعل قول للشخص بينهما، ولا يلحقها «سابقاً» ونحوه.
+        func cleanHit(_ claim: (text: String, official: Bool,
+                                 source: String),
+                      markers: [String]) -> Bool {
+            let words = LibraryStore.normalized(claim.text)
+                .components(separatedBy: CharacterSet.alphanumerics.inverted)
+                .filter { !$0.isEmpty }
+            let required = min(2, Set(nameTokens).count)
+            guard required > 0,
+                  Set(nameTokens).intersection(words).count >= required
+            else { return false }
+            let blockers: Set<String> = ["نفي", "ينفي", "نفت", "تنفي",
+                "لم", "لن", "ليس", "ليست", "زعم", "يزعم", "ادعي",
+                "يدعي", "قيل", "يشاع", "اتهم", "كان", "كانت"]
+            let speech: Set<String> = ["قال", "قالت", "يقول", "تقول",
+                                       "صرح", "صرحت", "اعلن", "اعلنت"]
+            for marker in markers {
+                let parts = marker.split(separator: " ").map(String.init)
+                guard parts.count <= words.count else { continue }
+                for start in 0...(words.count - parts.count)
+                where Array(words[start..<(start + parts.count)]) == parts {
+                    let before = words[max(0, start - 6)..<start]
+                    let blocked = before.enumerated().contains {
+                        offset, word in
+                        blockers.contains(word)
+                            && !before.dropFirst(offset + 1)
+                                .contains(where: speech.contains)
+                    }
+                    let afterStart = start + parts.count
+                    let after = Array(words[afterStart..<min(words.count, afterStart + 5)])
+                    let former = after.contains("سابقا")
+                        || after.contains("الماضي")
+                        || zip(after, after.dropFirst()).contains {
+                            $0 == "ثم" && ["ترك", "تركت", "ارتد"]
+                                .contains($1)
+                        }
+                    if !blocked && !former { return true }
+                }
+            }
+            return false
+        }
+        var sufficient: [String] = []
+        for (label, markers) in labels {
+            let hits = claims.filter { cleanHit($0, markers: markers) }
+            // ادعاءان من الصفحة نفسها مصدر واحد لا مصدران.
+            let sources = Set(hits.map {
+                $0.source.isEmpty
+                    ? LibraryStore.normalized($0.text) : $0.source
+            })
+            if hits.contains(where: { $0.official })
+                || sources.count >= 2 {
+                sufficient.append(label)
+            }
+        }
+        if sufficient.count > 1 {
+            return "الجواب المباشر: لم يثبت دينه المعلن؛ المصادر الكافية متعارضة (\(sufficient.joined(separator: "، ")))، فلا أجزم ولا أكفّر معيناً من مقتطف."
+        }
+        guard let label = sufficient.first else {
+            return "الجواب المباشر: لم يثبت دينه المعلن بمصدر كاف، فلا أقول مسلم ولا كافر من الاسم أو إشاعة أو مقتطف واحد غير رسمي."
+        }
+        if label == "الإسلام" {
+            return "الجواب المباشر: مسلم في الظاهر بحسب دينه المعلن في المصادر الكافية أدناه. حكم أي معتقد أو فعل موثق من كتبك، وتطبيقه على هذا المعين بشروطه وموانعه فيها، لا تكفير من مقتطف."
+        }
+        return "الجواب المباشر: غير مسلم بحسب دينه المعلن في المصادر الكافية أدناه، ودينه المعلن \(label). نقد العقيدة وذم باطلها بالدليل من كتبك، بلا سب شخص أو تهديد."
+    }
+    /// تدقيق آمن لكلام التطبيق فقط: مسافات وترقيم وتكرار أسطر.
+    /// لا يُستدعى على اقتباس أو مرجع أو نص مستخدم.
+    static func polishGenerated(_ text: String) -> String {
+        var seen: Set<String> = []
+        return text.components(separatedBy: "\n").compactMap { raw in
+            var line = raw
+            while line.contains("  ") {
+                line = line.replacingOccurrences(of: "  ", with: " ")
+            }
+            for mark in ["،", "؛", ".", "؟", ":"] {
+                line = line.replacingOccurrences(of: " " + mark,
+                                                 with: mark)
+            }
+            line = line.trimmingCharacters(in: .whitespaces)
+            guard !line.isEmpty, seen.insert(line).inserted else { return nil }
+            return line
+        }.joined(separator: "\n")
+    }
+    static func exactPhrase(_ text: String) -> String? {
+        let value = LibraryStore.normalized(text)
+        guard ["اين ورد", "في اي كتاب", "وين موجود", "اين موجود",
+               "وين هذا النص", "موضع هذا النص"]
+            .contains(where: { value.contains($0) }) else { return nil }
+        if let start = text.firstIndex(of: "«"),
+           let end = text[start...].firstIndex(of: "»"),
+           start < end {
+            let phrase = clean(String(text[text.index(after: start)..<end]))
+            return phrase.isEmpty ? nil : phrase
+        }
+        var phrase = text
+        for marker in ["أين ورد", "اين ورد", "في أي كتاب", "في اي كتاب",
+                       "وين موجود", "أين موجود", "اين موجود",
+                       "وين هذا النص", "موضع هذا النص", "النص",
+                       "يا شيخ"] {
+            phrase = phrase.replacingOccurrences(of: marker, with: " ")
+        }
+        phrase = clean(phrase)
+        return phrase.split(separator: " ").count >= 2 ? phrase : nil
     }
 }

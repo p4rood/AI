@@ -289,9 +289,16 @@ final class LineReader {
     /// إزاحة أول بايت في المخزن داخل الملف.
     private var bufferOffset: Int64 = 0
 
-    init?(_ url: URL) {
-        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+    init?(_ url: URL, offset: Int64 = 0) {
+        guard offset >= 0,
+              let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        if offset > 0 {
+            do { try handle.seek(toOffset: UInt64(offset)) }
+            catch { return nil }
+        }
         self.handle = handle
+        self.bufferOffset = offset
+        self.lineStartOffset = offset
     }
 
     private func compactIfNeeded() {
@@ -373,6 +380,10 @@ final class LibraryStore: ObservableObject {
     nonisolated static func indexURL(_ bookID: String) -> URL {
         booksDirectory.appendingPathComponent(bookID, isDirectory: true)
             .appendingPathComponent("index.tsv")
+    }
+    nonisolated static func termsDirectoryURL(_ bookID: String) -> URL {
+        booksDirectory.appendingPathComponent(bookID, isDirectory: true)
+            .appendingPathComponent("terms.tsv")
     }
     /// ذاكرة العلم لكل كتاب: عقدة لكل مقطع بمعرفه وبابه
     /// وموضوعاته وأحكامه ومراجع آياته وأحاديثه وبصمته.
@@ -789,6 +800,165 @@ final class LibraryStore: ObservableObject {
         return result
     }
 
+    /// بحث عبارة دقيق مطبّع من الفهرس الدائم القائم: قوائم
+    /// كلمات العبارة وحدها، تقاطعها من الأندر، ثم تحقق التتابع
+    /// في المقاطع المرشحة. لا كلمات وقف محذوفة، ولا مرادفات،
+    /// ولا كبت مواضع مكررة. النقص المعلن: لا دليل إزاحات
+    /// مفردات ولا ن-غرامات بعد، فقد يقرأ أسطر فهرس حتى يجد
+    /// كلمات العبارة كلها، وكتب PDF القديمة تُفحص مقاطعها.
+    func searchExactPhrase(_ phrase: String) async -> [DisplayPassage] {
+        let words = Self.phraseWords(phrase)
+        guard words.count >= 2 else { return [] }
+        let cacheKey = "exact|" + words.joined(separator: " ") + "|"
+            + installed.keys.sorted().joined(separator: ",") + "|"
+            + String(hiddenPassageIDs.count) + "|"
+            + books.map { "\($0.id.uuidString):\($0.passages.count)" }
+                .joined(separator: ",")
+        if let cached = KnowledgeCache.shared.result(for: cacheKey) {
+            return cached
+        }
+        await QuranStore.shared.ensureLoaded()
+        var result = QuranStore.shared.search(phrase, limit: 20).filter {
+            Self.containsPhrase($0.text, words: words)
+        }
+        let targets = Catalog.books.filter {
+            $0.id != "quran-tanzil" && installed[$0.id] != nil
+        }
+        let ids = targets.map { $0.id }
+        let titles = targets.map { $0.title }
+        let hidden = hiddenPassageIDs
+        let perBook = await Self.boundedParallel(
+            count: targets.count, limit: 3,
+            work: { index in
+                Self.exactIndexed(bookID: ids[index], title: titles[index],
+                                  words: words, hidden: hidden)
+            })
+        for found in perBook { result.append(contentsOf: found) }
+        for book in books where book.effectiveCategory == .trusted {
+            for passage in book.passages
+            where !hidden.contains(passage.id.uuidString)
+                && Self.containsPhrase(passage.text, words: words) {
+                result.append(DisplayPassage(
+                    id: passage.id.uuidString, bookID: book.id.uuidString,
+                    bookTitle: book.title,
+                    locator: "صفحة PDF \(passage.page)", heading: "",
+                    text: passage.text, category: .trusted,
+                    provisional: false))
+            }
+        }
+        result = Array(result.prefix(100))
+        KnowledgeCache.shared.store(result, for: cacheKey)
+        return result
+    }
+
+    nonisolated static func phraseWords(_ text: String) -> [String] {
+        normalized(text)
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }
+    }
+    nonisolated static func containsPhrase(_ text: String,
+                                           words: [String]) -> Bool {
+        let hay = " " + phraseWords(text).joined(separator: " ") + " "
+        return hay.contains(" " + words.joined(separator: " ") + " ")
+    }
+    nonisolated private static func exactIndexed(
+        bookID: String, title: String, words: [String],
+        hidden: Set<String>
+    ) -> [DisplayPassage] {
+        guard let reader = LineReader(indexURL(bookID)) else { return [] }
+        defer { reader.close() }
+        guard let header = reader.nextLine() else { return [] }
+        let head = header.split(separator: "\t")
+        guard head.count == 3, head[0] == "#v2",
+              let chunkCount = Int(head[1]),
+              let chunksBytes = Int64(head[2]),
+              let attributes = try? FileManager.default.attributesOfItem(
+                  atPath: chunksURL(bookID).path),
+              let size = attributes[.size] as? NSNumber,
+              size.int64Value == chunksBytes,
+              let offsetsLine = reader.nextLine() else { return [] }
+        let offsets = offsetsLine.split(separator: ",")
+            .compactMap { Int64($0) }
+        guard offsets.count == chunkCount else { return [] }
+        // الفهرس القائم لا يحمل كلمات من حرف واحد؛ التتابع
+        // الكامل يتحقق بعد جلب المرشح، فلا تضيع دقته.
+        let wanted = Set(words.filter { $0.count >= 2 && $0.count <= 30 })
+        guard !wanted.isEmpty else { return [] }
+        var postings: [String: Set<Int>] = [:]
+        func accept(_ line: String) -> String? {
+            guard let tab = line.firstIndex(of: "\t") else { return nil }
+            let word = String(line[..<tab])
+            if wanted.contains(word) {
+                postings[word] = Set(line[line.index(after: tab)...]
+                    .split(separator: ",").compactMap {
+                        $0.split(separator: ":").first.flatMap { Int($0) }
+                    }.filter { $0 >= 0 && $0 < chunkCount })
+            }
+            return word
+        }
+        // دليل بادئات للفهارس الجديدة: قفز لقسم حرفي الكلمة
+        // بدل قراءة أسطر الفهرس من أوله. غيابه أو فساده يرجع
+        // للمسح القائم، فلا تكسر فهارس قديمة.
+        var directory: [String: Int64]? = nil
+        if let text = try? String(contentsOf: termsDirectoryURL(bookID),
+                                  encoding: .utf8),
+           let indexAttributes = try? FileManager.default
+               .attributesOfItem(atPath: indexURL(bookID).path),
+           let indexSize = indexAttributes[.size] as? NSNumber {
+            let lines = text.components(separatedBy: "\n")
+            if lines.first == "#d1\t\(chunksBytes)\t\(indexSize.int64Value)" {
+                var parsed: [String: Int64] = [:]
+                for line in lines.dropFirst() {
+                    let parts = line.split(separator: "\t")
+                    if parts.count == 2, let offset = Int64(parts[1]),
+                       offset >= 0, offset < indexSize.int64Value {
+                        parsed[String(parts[0])] = offset
+                    }
+                }
+                if !parsed.isEmpty { directory = parsed }
+            }
+        }
+        if let directory {
+            for word in wanted {
+                guard let offset = directory[String(word.prefix(2))]
+                else { continue }
+                guard let section = LineReader(indexURL(bookID),
+                                               offset: offset)
+                else { continue }
+                while let line = section.nextLine() {
+                    guard let current = accept(line) else { continue }
+                    if current >= word { break }
+                }
+                section.close()
+            }
+        } else {
+            while let line = reader.nextLine(),
+                  postings.count < wanted.count {
+                _ = accept(line)
+            }
+        }
+        guard postings.count == wanted.count else { return [] }
+        let lists = postings.values.sorted { $0.count < $1.count }
+        var candidates = lists[0]
+        for list in lists.dropFirst() { candidates.formIntersection(list) }
+        guard let handle = try? FileHandle(forReadingFrom: chunksURL(bookID))
+        else { return [] }
+        defer { try? handle.close() }
+        let decoder = JSONDecoder()
+        return candidates.sorted().compactMap { ord in
+            guard let chunk = readChunk(handle: handle,
+                                        offset: offsets[ord],
+                                        decoder: decoder),
+                  !hidden.contains(chunk.id),
+                  containsPhrase(chunk.heading + " " + chunk.text,
+                                 words: words) else { return nil }
+            return DisplayPassage(
+                id: chunk.id, bookID: bookID, bookTitle: title,
+                locator: chunk.locator, heading: chunk.heading,
+                text: chunk.text, category: .trusted, provisional: true)
+        }
+    }
+
     /// روابط ذاكرة العلم من الدليل المعروض: آية إلى تفسير
     /// الطبري، وبخاري إلى فتح الباري وعكسه، وأي مقطع يستشهد
     /// بآية صراحة إلى نصها من القرآن نفسه، وكتاب عالم يذكر
@@ -984,9 +1154,14 @@ final class LibraryStore: ObservableObject {
         guard FileManager.default.createFile(atPath: temporary.path, contents: nil),
               let output = try? FileHandle(forWritingTo: temporary) else { return false }
         var ok = true
+        var written: Int64 = 0
+        var directory: [String: Int64] = [:]
         func write(_ text: String) {
             guard ok else { return }
-            do { try output.write(contentsOf: Data(text.utf8)) } catch { ok = false }
+            do {
+                try output.write(contentsOf: Data(text.utf8))
+                written += Int64(text.utf8.count)
+            } catch { ok = false }
         }
         write("#v2\t\(ordinal)\t\(size.int64Value)\n")
         write(offsets.map { String($0) }.joined(separator: ",") + "\n")
@@ -994,6 +1169,10 @@ final class LibraryStore: ObservableObject {
         for word in postings.keys.sorted() {
             let list = (postings[word] ?? []).map { "\($0.0):\($0.1)" }
                 .joined(separator: ",")
+            let prefix = String(word.prefix(2))
+            if directory[prefix] == nil {
+                directory[prefix] = written + Int64(batch.utf8.count)
+            }
             batch += word + "\t" + list + "\n"
             if batch.utf8.count > 64 * 1024 { write(batch); batch = "" }
         }
@@ -1003,6 +1182,18 @@ final class LibraryStore: ObservableObject {
         try? FileManager.default.removeItem(at: destination)
         do {
             try FileManager.default.moveItem(at: temporary, to: destination)
+            // دليل إزاحات بادئات بجانب الفهرس؛ فشله لا يفشل
+            // الفهرس، والبحث يرجع للمسح عند غيابه أو فساده.
+            if let attributes = try? FileManager.default
+                   .attributesOfItem(atPath: destination.path),
+               let indexSize = attributes[.size] as? NSNumber {
+                var text = "#d1\t\(size.int64Value)\t\(indexSize.int64Value)\n"
+                for prefix in directory.keys.sorted() {
+                    text += "\(prefix)\t\(directory[prefix] ?? 0)\n"
+                }
+                try? text.write(to: termsDirectoryURL(bookID),
+                                atomically: true, encoding: .utf8)
+            }
             return true
         } catch {
             try? FileManager.default.removeItem(at: temporary)

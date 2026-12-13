@@ -4568,8 +4568,36 @@ enum SheikhDirectAnswer {
         primary: [DisplayPassage],
         ranked: [SheikhMind.RankedEvidence],
         subjectTokens: [String]) -> (String, String) {
-        let subject = subjectTokens.isEmpty
-            ? "هذا" : subjectTokens.prefix(3).joined(separator: " ")
+        // الموضوع المعروض من كلام المستخدم الأصلي لا طبقة
+        // البحث المطبعة: «الزكاة/الموسيقى/الإسبال» لا تخرج
+        // «الزكاه/الموسيقي/الاسبال». وعند جهل جنس الموضوع
+        // وعدده تصاغ الجملة حول «حكم» المذكر بدل تخمين
+        // «هذا/هذه» وضمير قد يخالفانه.
+        var originalWords: [String: String] = [:]
+        for word in query.components(
+            separatedBy: CharacterSet.alphanumerics.inverted)
+        where !word.isEmpty {
+            let key = LibraryStore.normalized(word)
+            if originalWords[key] == nil { originalWords[key] = word }
+        }
+        // إطار الشرط والاستثناء ليس من اسم الموضوع المعروض.
+        var displayTokens = subjectTokens
+        if let cut = displayTokens.firstIndex(where: {
+            ["الا", "بس", "لكن"].contains($0)
+        }), cut > 0 {
+            displayTokens = Array(displayTokens[..<cut])
+        }
+        displayTokens = displayTokens.filter {
+            !["اذا", "لو", "ان", "كان", "يكون", "عندي", "فما",
+              "حكمه", "حكمها"].contains($0)
+        }
+        if displayTokens.isEmpty { displayTokens = subjectTokens }
+        let subject = displayTokens.isEmpty
+            ? "ما سألت عنه"
+            : displayTokens.prefix(3)
+                .map { originalWords[$0] ?? $0 }
+                .joined(separator: " ")
+        let ruling = "حكم «\(subject)»"
         let yesNo = value.hasPrefix("هل") || value.contains(" هل ")
             || value.contains("يصير") || value.contains("يجوز")
         guard let verdict else {
@@ -4604,8 +4632,8 @@ enum SheikhDirectAnswer {
                 headline = "لا يا شيخ، ليس هذا من الإسلام في نص كتبك؛ النص قرنه بلفظ «\(verdict.phrase)»."
             } else {
                 headline = yesNo
-                    ? "نعم يا شيخ، هذا كفر بحسب نص كتبك بلفظه."
-                    : "هذا كفر يا شيخ بحسب نص كتبك بلفظه."
+                    ? "نعم يا شيخ، \(ruling) كفر بحسب نص كتبك بلفظه."
+                    : "\(ruling) كفر يا شيخ بحسب نص كتبك بلفظه."
             }
         case "haram":
             if value.contains("ربا") {
@@ -4616,43 +4644,43 @@ enum SheikhDirectAnswer {
                 headline = "الزنا حرام يا شيخ، والنص نهى حتى عن قربانه؛ فلا تقربه."
             } else {
                 headline = value.contains("يجوز") || value.contains("يصير")
-                    ? "لا يا شيخ، لا يجوز؛ هذا حرام بحسب نص كتبك بلفظه."
-                    : "هذا حرام يا شيخ بحسب نص كتبك بلفظه، فلا تقربه."
+                    ? "لا يا شيخ، لا يجوز؛ \(ruling) حرام بحسب نص كتبك بلفظه."
+                    : "\(ruling) حرام يا شيخ بحسب نص كتبك بلفظه."
             }
         case "wajib":
             if value.contains("توحيد") {
                 headline = "التوحيد واجب يا شيخ، وهو أن تعبد الله وحده ولا تشرك به شيئاً؛ هذا أصل دينك في نص كتبك."
             } else {
                 headline = yesNo
-                    ? "نعم يا شيخ، هذا واجب بحسب نص كتبك بلفظه."
-                    : "هذا واجب يا شيخ بحسب نص كتبك بلفظه."
+                    ? "نعم يا شيخ، \(ruling) واجب بحسب نص كتبك بلفظه."
+                    : "\(ruling) واجب يا شيخ بحسب نص كتبك بلفظه."
             }
         case "bidah":
-            headline = "هذه بدعة يا شيخ بحسب نص كتبك بلفظه، فاتركها."
+            headline = "\(ruling) أنه بدعة يا شيخ بحسب نص كتبك بلفظه."
         case "makruh":
-            headline = "هذا مكروه يا شيخ بحسب نص كتبك بلفظه."
+            headline = "\(ruling) مكروه يا شيخ بحسب نص كتبك بلفظه."
         case "halal":
             headline = yesNo
                 ? "نعم يا شيخ، يجوز؛ نص كتبك يقرنه بلفظ «\(verdict.phrase)»."
-                : "هذا مباح يا شيخ بحسب نص كتبك بلفظه."
+                : "\(ruling) مباح يا شيخ بحسب نص كتبك بلفظه."
         // نفي صريح في النص: يُقال بنفيه كما هو، لا يُقلب
         // إثباتاً ولا يُزاد عليه حكم آخر لم يقله النص.
         case "notHaram":
-            headline = "لا يا شيخ، ليس حراماً بحسب نص كتبك بلفظه؛ فلا أحرّم ما نفى النص تحريمه."
+            headline = "لا يا شيخ، \(ruling) ليس حراماً بحسب نص كتبك بلفظه؛ فلا أحرّم ما نفى النص تحريمه."
         case "notKufr":
-            headline = "لا يا شيخ، ليس كافراً ولا يكفر بهذا بحسب نص كتبك بلفظه؛ فلا أكفّر بلا نص."
+            headline = "لا يا شيخ، \(ruling) ليس كفراً، ولا يكفر بهذا وحده بحسب نص كتبك بلفظه؛ فلا أكفّر بلا نص."
         case "notWajib":
-            headline = "لا يا شيخ، ليس واجباً بحسب نص كتبك بلفظه؛ فلا أفرضه عليك بلا نص."
+            headline = "لا يا شيخ، \(ruling) ليس واجباً بحسب نص كتبك بلفظه؛ فلا أفرضه عليك بلا نص."
         case "notHalal":
-            headline = "لا يا شيخ، ليس حلالاً بحسب نص كتبك بلفظه؛ ولا أزيد على نفي النص حكماً لم يقله."
+            headline = "لا يا شيخ، \(ruling) ليس حلالاً بحسب نص كتبك بلفظه؛ ولا أزيد على نفي النص حكماً لم يقله."
         case "notBidah":
-            headline = "لا يا شيخ، ليست بدعة بحسب نص كتبك بلفظه؛ فلا أبدّع ما نفى النص عنه البدعة."
+            headline = "لا يا شيخ، \(ruling) ليس بدعة بحسب نص كتبك بلفظه؛ فلا أبدّع ما نفى النص عنه البدعة."
         case "notMakruh":
-            headline = "لا يا شيخ، ليس مكروهاً بحسب نص كتبك بلفظه."
+            headline = "لا يا شيخ، \(ruling) ليس مكروهاً بحسب نص كتبك بلفظه."
         case "notSunnah":
-            headline = "لا يا شيخ، ليس سنة بحسب نص كتبك بلفظه؛ فلا أنسبه إلى السنة بلا نص."
+            headline = "لا يا شيخ، \(ruling) ليس سنة بحسب نص كتبك بلفظه؛ فلا أنسبه إلى السنة بلا نص."
         case "sunnah":
-            headline = "هذا سنة يا شيخ بحسب نص كتبك بلفظه."
+            headline = "\(ruling) سنة يا شيخ بحسب نص كتبك بلفظه."
         default:
             headline = "يا شيخ، لم أجد في كتبك لفظ حسم صريحاً، فلن أخترع حكماً."
         }
@@ -4692,13 +4720,16 @@ enum SheikhDirectAnswer {
                 + "\(ijma.bookTitle) — \(ijma.locator)، "
                 + "وهو في «المزيد من الأدلة» بنصه؛ لا أدّعي إجماعاً من عندي."
         }
+        // شرط السؤال أو استثناؤه يلحق بسجل الخلاف أو
+        // الإجماع الصريح ولا يستبدله، وقيد النص الذي ظهر في
+        // العنوان لا يعاد تحذيراً مطولاً ثانياً.
         if SheikhMind.isConditional(value) {
-            line2 = "انتبه لشرطك في السؤال وطبّقه على لفظ النص كما هو؛ ما لم يذكره النص لا أثبته له."
+            line2 += " وانتبه لشرطك في السؤال وطبّقه على لفظ النص كما هو؛ ما لم يذكره النص لا أثبته له."
         } else if SheikhMind.hasException(value) {
-            line2 = "استثناءك بـ«بس/لكن/إلا» يحتاج نصاً يذكر حالك المستثناة بلفظها؛ إن لم تجده في المرفق فحدّدها وأبحث بكلماتها."
+            line2 += " واستثناءك بـ«بس/لكن/إلا» يحتاج نصاً يذكر حالك المستثناة بلفظها؛ إن لم تجده في المرفق فحدّدها وأبحث بكلماتها."
         }
         if verdict.conditioned {
-            line2 += " ولفظ النص نفسه مقيد بشرطه واستثنائه في سياقه المرفق، فلا أطلقه بلا قيده؛ اقرأ القيد بمرجعه قبل تنزيله."
+            line2 += " وطبّق قيد النص المرفق بمرجعه قبل تنزيله."
         }
         return (finalHeadline, line1 + "\n" + line2)
     }

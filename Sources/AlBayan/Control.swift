@@ -670,6 +670,88 @@ final class AppModel: ObservableObject {
             return
         }
 
+        // طلبا 18:29 و18:33: منع صريح قبل أي ويب، ثم نص
+        // دقيق، ثم دين شخص ومعتقداته بمصادر وقيود.
+        if let command = SheikhEntityPolicy.blockCommand(
+            text, lastTopic: lastTopic) {
+            var saved = SheikhEntityPolicy.blocks()
+            if let index = saved.firstIndex(where: {
+                SheikhEntityPolicy.matches($0, name: command.name)
+            }) {
+                if !command.description.isEmpty {
+                    saved[index].descriptions.append(command.description)
+                }
+            } else {
+                saved.append(SheikhEntityPolicy.Block(
+                    name: command.name,
+                    descriptions: command.description.isEmpty
+                        ? [] : [command.description]))
+            }
+            SheikhEntityPolicy.save(saved)
+            lastTopic = command.name
+            if command.description.isEmpty {
+                await replyDialogue(
+                    "تم يا شيخ. منعت البحث الخارجي والكاش عن «\(command.name)» حتى تلغي المنع صراحة. أعطني صفاتهم كما تراها، فأقيسها صفة صفة إلى القرآن وكتبك وحدها.",
+                    speakAnswer: speakAnswer)
+            } else {
+                await answerBlockedDescription(
+                    name: command.name,
+                    description: command.description,
+                    speakAnswer: speakAnswer)
+            }
+            return
+        }
+        if let name = SheikhEntityPolicy.unblockName(
+            text, lastTopic: lastTopic) {
+            SheikhEntityPolicy.save(SheikhEntityPolicy.blocks().filter {
+                !SheikhEntityPolicy.matches($0, name: name)
+            })
+            await replyDialogue(
+                "ألغيت منع البحث عن «\(name)» يا شيخ.",
+                speakAnswer: speakAnswer)
+            return
+        }
+        if let alias = SheikhEntityPolicy.aliasCommand(
+            text, blocks: SheikhEntityPolicy.blocks(),
+            lastTopic: lastTopic) {
+            var saved = SheikhEntityPolicy.blocks()
+            if let index = saved.firstIndex(where: {
+                $0.name == alias.target
+            }) {
+                saved[index].aliases =
+                    (saved[index].aliases ?? []) + [alias.alias]
+                SheikhEntityPolicy.save(saved)
+            }
+            lastTopic = alias.target
+            await replyDialogue(
+                "تم يا شيخ. «\(alias.alias)» اسم بديل مسجل بأمرك لـ«\(alias.target)»، والمنع يشمله بلا بحث عنه.",
+                speakAnswer: speakAnswer)
+            return
+        }
+        if let blocked = SheikhEntityPolicy.matchedBlock(
+            in: text, blocks: SheikhEntityPolicy.blocks()) {
+            let described = SheikhEntityPolicy.description(in: text)
+            if described.isEmpty {
+                await replyDialogue(
+                    "بحث «\(blocked.name)» ممنوع بأمرك يا شيخ، فلا ويب ولا كاش عنه. أعطني صفاتهم أو قل «ألغ منع البحث عن \(blocked.name)».",
+                    speakAnswer: speakAnswer)
+            } else {
+                await answerBlockedDescription(
+                    name: blocked.name, description: described,
+                    speakAnswer: speakAnswer)
+            }
+            return
+        }
+        if let phrase = SheikhEntityPolicy.exactPhrase(text) {
+            await answerExactPhrase(phrase, speakAnswer: speakAnswer)
+            return
+        }
+        if let person = SheikhEntityPolicy.personReligionName(text) {
+            await answerBelief(person, original: text,
+                               speakAnswer: speakAnswer, isPerson: true)
+            return
+        }
+
         // متابعة آخر مقطع: تصحيح اسم المتكلم، أو سؤال عما قال
         // ومنهجه ورأي شيخ وطعن الناس فيه وموته، من سياقه
         // المحفوظ وبحث موثق، بلا إعادة رفع ولا تعرف على وجه.
@@ -1357,6 +1439,16 @@ final class AppModel: ObservableObject {
                         variants: [String]? = nil,
                         includeDomains: [String]? = nil,
                         excludeDomains: [String]? = nil) async -> WebSearchOutcome {
+        // بوابة ثانية: كيان منع المستخدم بحثه لا يصل إلى
+        // Tavily ولا إلى كاش خارجي من أي مسار.
+        if SheikhEntityPolicy.isBlocked(query)
+            || (variants ?? []).contains(where: {
+                SheikhEntityPolicy.isBlocked($0)
+            }) {
+            var outcome = WebSearchOutcome()
+            outcome.failures.append("بحث هذا الكيان ممنوع بأمرك")
+            return outcome
+        }
         activity = .searchingWeb
         defer { activity = nil }
         return await external.search(
@@ -2310,8 +2402,81 @@ final class AppModel: ObservableObject {
     /// باقتباس ومرجع: وافقت أو خالفت أو لم يثبت أو لم أجده.
     /// الحكم على المعتقد والفعل الموثق، وتطبيقه على شخص بعينه
     /// بقيوده في الكتب، بلا تعميم على كل فرد ولا تهديد.
+    private func answerExactPhrase(_ phrase: String,
+                                   speakAnswer: Bool) async {
+        isAnswering = true
+        defer { isAnswering = false; activity = nil }
+        activity = .verifying
+        let found = await store.searchExactPhrase(phrase)
+        lastResults = found
+        let text = SheikhEntityPolicy.polishGenerated(found.isEmpty
+            ? "لم أجده في مكتبتك بهذا التتابع المطبّع يا شيخ، فلا أخترع موضعاً. جرّب كلمات أقرب أو صحح كلمة واحدة."
+            : "وجدته يا شيخ في \(found.count) موضعاً\(found.count == 100 ? " على الأقل، وأعرض أول مئة" : "")، بلا كبت تكرار. النصوص المرفقة حرفية بكتبها وأبوابها ومراجعها.")
+        messages.append(ChatMessage(
+            isUser: false, text: text,
+            passages: Array(found.prefix(3)),
+            morePassages: Array(found.dropFirst(3))))
+        memory.recordAssistant(text)
+        saveMemory()
+        if speakAnswer { await voice.speakAndWait(text) }
+    }
+
+    private func answerBlockedDescription(
+        name: String, description: String, speakAnswer: Bool
+    ) async {
+        isAnswering = true
+        defer { isAnswering = false; activity = nil }
+        var saved = SheikhEntityPolicy.blocks()
+        if let index = saved.firstIndex(where: { $0.name == name }),
+           !saved[index].descriptions.contains(description) {
+            saved[index].descriptions.append(description)
+            SheikhEntityPolicy.save(saved)
+        }
+        let traits = SheikhEntityPolicy.traits(description)
+        var passages: [DisplayPassage] = []
+        var lines = ["يا شيخ، لم أبحث عن «\(name)» في الويب ولا الكاش. هذا وصف المستخدم غير المتحقق، أقيسه صفة صفة إلى القرآن وكتبك وحدها."]
+        for (index, trait) in traits.enumerated() {
+            let found = await store.search(
+                trait, category: .trusted,
+                onBook: { [weak self] title in
+                    self?.activity = .searchingBook(title)
+                })
+            for passage in found
+            where !passages.contains(where: { $0.id == passage.id }) {
+                passages.append(passage)
+            }
+            let measure = SheikhDoctrineGuard.measure(
+                claim: trait, evidence: found)
+            var line = "\(index + 1). الصفة الموصوفة: \(trait). \(measure)"
+            if measure.hasPrefix("وافقت") {
+                line += " وهذه صفة حسنة أمدحها بقوة إن كانت كما وصفت."
+            }
+            if let note = SheikhEntityPolicy.killingNote(
+                trait: trait, hasEvidence: !found.isEmpty) {
+                line += " " + note
+            }
+            lines.append(line)
+        }
+        if traits.isEmpty {
+            lines.append("لم أجد صفة واضحة أقيسها؛ أعطني صفاتهم مفصلة.")
+        }
+        // الأسطر تحمل وصف المستخدم، فلا يمر عليها مدقق اللغة.
+        let text = lines.joined(separator: "\n")
+        lastResults = passages
+        messages.append(ChatMessage(
+            isUser: false, text: text,
+            passages: Array(passages.prefix(2)),
+            morePassages: Array(passages.dropFirst(2))))
+        memory.recordAssistant(text)
+        saveMemory()
+        if speakAnswer {
+            await voice.speakAndWait(String(text.prefix(900)))
+        }
+    }
+
     private func answerBelief(_ topic: String, original: String,
-                              speakAnswer: Bool) async {
+                              speakAnswer: Bool,
+                              isPerson: Bool = false) async {
         lastTopic = topic
         lastTopicReligious = true
         discussionTopic = nil
@@ -2359,10 +2524,22 @@ final class AppModel: ObservableObject {
                          "ايران", "إيران", "تركيا"]
             .contains { original.contains($0) }
             || original.contains(where: { $0.isNumber })
-        lines.append("يا شيخ، الكيان كما سمّيته أنت: «\(topic)»."
+        lines.append(isPerson
+            ? "يا شيخ، الشخص كما سمّيته أنت: «\(topic)». أبدأ بدينه المعلن ومعتقداته من كلامه ومصادره ثم المستقلة؛ إن التبس الاسم أو غاب مصدر كاف قلت لم يثبت، ولا أحكم من إشاعة."
+            : "يا شيخ، الكيان كما سمّيته أنت: «\(topic)»."
             + (specified
                 ? ""
                 : " لم تحدد بلداً أو زمناً أو فصيلاً، فإن تعددت فصائل بهذا الاسم حدّدها؛ لن أعمم نتيجة فصيل على غيره."))
+        if isPerson {
+            lines.append(SheikhEntityPolicy.declaredReligionLine(
+                name: topic,
+                claims: claims.map {
+                    (text: $0.claim,
+                     official: $0.sourceClass.hasPrefix("رسمي"),
+                     source: $0.record.urlString)
+                },
+                titles: outcome.records.map { $0.title }))
+        }
         if claims.isEmpty {
             lines.append("أولاً — معتقداتهم من مصادرهم: بحثت بعدة استعلامات في مصادرهم الرسمية ثم المستقلة ولم أجد نقطة موثقة كافية بجملة منسوبة لمصدرها، فلن أنسب إليهم معتقداً بلا مصدر ولا أشهّر بهم ولا آخذ كلام خصومهم وحده.")
         } else {
@@ -2403,6 +2580,13 @@ final class AppModel: ObservableObject {
             for (index, measure) in measures.enumerated() {
                 lines.append("\(index + 1). \(measure)")
             }
+        }
+        let claimText = LibraryStore.normalized(
+            claims.map { $0.claim }.joined(separator: " "))
+        if ["مسيحي", "يهودي", "ملحد", "بوذي", "هندوسي"]
+            .contains(where: { claimText.contains($0) }),
+           !passages.isEmpty {
+            lines.append("الدين المنسوب في المصادر أعلاه غير الإسلام؛ لا أجامل ولا أدلّس: عقيدته تُنقد ويُذم باطلها بالدليل من كتبك المرفقة، بلا سب أشخاص أو تهديد أو نسبة معتقد لم يثبت.")
         }
         lines.append("ثالثاً — الحكم على المعتقد والفعل الموثق أعلاه وحده؛ لا تعميم على كل فرد، وتطبيقه على شخص بعينه بقيوده وشروطه في كتبك، ولا تهديد ولا سب. ما لم تثبته المصادر أو لم تمسّه نصوص كتبك أقول فيه لم يثبت أو لم أجده، بلا تدليس.")
         let reviewed = SheikhDoctrineGuard.review(
