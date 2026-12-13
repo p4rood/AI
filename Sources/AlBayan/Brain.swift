@@ -61,11 +61,75 @@ enum PrivateBrain {
     enum Intent { case question, lesson, quiz }
 
     static func intent(_ normalized: String) -> Intent {
-        if normalized.contains("اختبرني") || normalized.contains("اختبار") ||
-            normalized.contains("اسالني") { return .quiz }
-        if normalized.contains("درس") || normalized.contains("علمني") { return .lesson }
+        // مطابقة كلمة كاملة بلواصقها لا جزئية: «مدرسة/يدرس» كانتا
+        // درساً و«الاختبارات/يعلمني» اختباراً ودرساً، فسؤال حكم
+        // «العمل في مدرسة» أو «الغش في الاختبارات» يخرج درساً أو
+        // اختباراً بدل جواب حكم. واسم الدرس/الاختبار موضوعاً في
+        // سؤال حكم («حكم درس التوحيد/حكم الاختبار») سؤال لا طلب،
+        // إلا بفعل طلب قبله («اعطني درساً عن حكم الخمر»). والنفي
+        // القريب («بدون اختبار/لا أريد درساً/مو درس») يلغي العلامة.
+        let words = normalized
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }
+        func canonical(_ word: String) -> String {
+            var value = word
+            for prefix in ["وال", "بال", "فال", "لل", "ال"]
+            where value.hasPrefix(prefix)
+                && value.count > prefix.count + 2 {
+                value = String(value.dropFirst(prefix.count)); break
+            }
+            if value.count > 3, let first = value.first,
+               first == "و" || first == "ف" {
+                value = String(value.dropFirst())
+            }
+            return value
+        }
+        let canon = words.map(canonical)
+        // إطار سؤال الحكم وحده، لا ألفاظ الحكم والموضوع: «درس في
+        // الشرك/عن الحرام» درس يبقى درساً.
+        let ruling: Set<String> = ["حكم", "احكام", "هل", "يجوز", "ام"]
+        let hasRuling = canon.contains { ruling.contains($0) }
+        let negators: Set<String> = ["لا", "ما", "مو", "بدون", "بلا",
+                                     "ليس", "موش"]
+        let requestVerbs: Set<String> = [
+            "اريد", "اعطني", "عطني", "ابدا", "سوي", "اعمل",
+            "هات", "جيب", "خذني",
+        ]
+        // أول علامة صالحة بترتيب الكلام تحسم: «علمني ثم اختبرني»
+        // درس أولاً كما قال.
+        for (index, word) in canon.enumerated() {
+            let explicit: Intent?
+            let noun: Intent?
+            switch word {
+            case "اختبرني", "اسالني": explicit = .quiz; noun = nil
+            case "علمني": explicit = .lesson; noun = nil
+            case "اختبار", "اختبارا": explicit = nil; noun = .quiz
+            case "درس", "درسا", "دروس": explicit = nil; noun = .lesson
+            default: explicit = nil; noun = nil
+            }
+            guard let intent = explicit ?? noun else { continue }
+            let before = canon[max(0, index - 3)..<index]
+            if before.suffix(2).contains(where: { negators.contains($0) }) {
+                continue
+            }
+            if noun != nil, hasRuling,
+               !before.contains(where: { requestVerbs.contains($0) }) {
+                continue
+            }
+            return intent
+        }
         return .question
     }
+
+    /// جذور معروفة معلنة (مفاتيح المرادفات واللهجة وقيمها):
+    /// بها نفرق حرفاً لاصقاً من أول الكلمة الأصلي.
+    static let knownRoots: Set<String> = {
+        var roots = Set(synonyms.keys)
+        for values in synonyms.values { roots.formUnion(values) }
+        roots.formUnion(dialect.keys)
+        for values in dialect.values { roots.formUnion(values) }
+        return roots
+    }()
 
     /// جذع خفيف معلن: نزع سوابق ولواحق شائعة، لا ادعاء صرف كامل.
     static func stem(_ word: String) -> String {
@@ -73,15 +137,29 @@ enum PrivateBrain {
         for prefix in ["وال", "بال", "كال", "فال", "لل", "ال"] where value.hasPrefix(prefix) && value.count > prefix.count + 2 {
             value = String(value.dropFirst(prefix.count)); break
         }
+        func suffixStripped(_ candidate: String) -> String {
+            for suffix in ["هما", "كما", "ها", "هم", "هن", "كم", "نا", "ين", "ون", "ان", "ات", "ه", "ي"]
+            where candidate.hasSuffix(suffix) && candidate.count > suffix.count + 2 {
+                return String(candidate.dropLast(suffix.count))
+            }
+            return candidate
+        }
         if value.count > 3, let first = value.first, "وبلكف".contains(first) {
-            // لا ننزع حرفاً واحداً إلا إن بقي جذع معقول؛ الصيغة الأصلية تبقى في المجموعة.
-            value = String(value.dropFirst())
+            // الحرف الواحد قد يكون لاصقاً («وخمر/لزكاة») وقد يكون
+            // أول الكلمة الأصلي («الكتاب/البدعة/الولاء/الكلام»):
+            // نزعه بلا قيد ولّد صيغاً كاذبة («تاب/دعه/لاء/لام»)
+            // تقبل مقاطع لا علاقة لها بالسؤال. لا يُنزع إلا إن
+            // بقي جذر معروف معلن، بصيغته أو بعد نزع لاحقته
+            // («وخمره» ← «خمر»)؛ والصيغة الأصلية تبقى في المجموعة.
+            let rest = String(value.dropFirst())
+            if knownRoots.contains(rest)
+                || knownRoots.contains(suffixStripped(rest)) {
+                value = rest
+            }
         }
-        for suffix in ["هما", "كما", "ها", "هم", "هن", "كم", "نا", "ين", "ون", "ان", "ات", "ه", "ي"]
-        where value.hasSuffix(suffix) && value.count > suffix.count + 2 {
-            value = String(value.dropLast(suffix.count)); break
-        }
-        return value
+        // جذر معروف لا تُنزع لاحقته: «زكاه/صلاه» مفتاحا مرادفات،
+        // ونزع «ه» منهما يقطع التوسيع إلى «صدقه/صلوات».
+        return knownRoots.contains(value) ? value : suffixStripped(value)
     }
 
     /// مرادفات دينية معلنة في الكود، قابلة للمراجعة، لا معرفة خفية.
@@ -860,50 +938,231 @@ enum SheikhMind {
     // MARK: تصحيح قصد وتفضيل صريح
 
     /// «لا أقصد هذا، أقصد كذا» / «مو قصدي كذا، قصدي كذا»:
-    /// يرجع المقصود فعلاً ليُعالج، ويسجل التصحيح في الذاكرة.
+    /// يرجع المقصود المثبت فعلاً ليُعالج، ويسجل التصحيح في
+    /// الذاكرة. المنفي وحده («مو قصدي الخمر») ليس مقصوداً أبداً:
+    /// يُسأل عن المقصود ولا يُعالج المنفي. والذكر لا تصحيح:
+    /// سؤال معنى («شنو معنى قصدي»)، أو منقول («قال الشيخ
+    /// قصدي»)، أو كلمة تحملها جزئياً («مقصدي/أقصدك»)، أو
+    /// تمهيد اعتذار قبل سؤال («ما أقصد أزعجك بس شنو حكم…»)
+    /// يمر بالتوجيه العادي. بلا هذا كان التصحيح يسبق كل شيء
+    /// فيقلب المنفي مقصوداً ويخطف سؤال المعنى والاعتذار.
     static func correctionIntent(normalized: String,
                                  original: String) -> String?? {
-        let markers = ["لا اقصد", "مو قصدي", "ما اقصد", "ليس قصدي",
-                       "غلط قصدي", "اقصد", "قصدي"]
-        guard markers.contains(where: { normalized.contains($0) }) else {
-            return nil
-        }
-        // المقصود بعد آخر «قصدي/أقصد» في النص الأصلي.
-        let words = original.components(
+        _ = normalized
+        let words: [String] = original.components(
             separatedBy: CharacterSet.whitespacesAndNewlines.union(
-                CharacterSet(charactersIn: "،,."))).filter { !$0.isEmpty }
-        var intended: [String] = []
-        for (index, word) in words.enumerated() {
-            let plain = LibraryStore.normalized(word)
-            if plain == "قصدي" || plain == "اقصد" {
-                intended = Array(words.dropFirst(index + 1))
+                CharacterSet(charactersIn: "،,.؟?؛:«»\"()")))
+            .filter { !$0.isEmpty }
+        let plain: [String] = words.map { LibraryStore.normalized($0) }
+        // علامة كلمة كاملة، بواو/فاء لاصقة فقط («وقصدي»)؛
+        // «مقصدي/بقصدي/أقصدك» ليست علامة.
+        var markers: [Int] = []
+        for index in plain.indices {
+            var word = plain[index]
+            if word.count > 4, word.hasPrefix("و") || word.hasPrefix("ف") {
+                word = String(word.dropFirst())
+            }
+            if word == "قصدي" || word == "اقصد" {
+                markers.append(index)
             }
         }
-        let joined = intended.joined(separator: " ")
-            .trimmingCharacters(in: .whitespaces)
-        if joined.isEmpty || ["هذا", "هذه", "ذلك"].contains(
-            LibraryStore.normalized(joined)) {
-            return .some(nil) // تصحيح بلا مقصود: اسأل ولا تخمن
+        guard let first = markers.first else { return nil }
+        let negators: Set<String> = ["لا", "ما", "مو", "موش", "ليس"]
+        func isNegated(_ index: Int) -> Bool {
+            index > 0 && negators.contains(plain[index - 1])
         }
-        return .some(joined)
+        var affirmed: [Int] = []
+        var negated: [Int] = []
+        for index in markers {
+            if isNegated(index) { negated.append(index) }
+            else { affirmed.append(index) }
+        }
+        // ذكر لا تصحيح، ما لم توجد بنية تصحيح صريحة (منفي ثم
+        // مثبت) فهي تحسم ولو سبقها سؤال معنى أو نقل.
+        if negated.isEmpty {
+            let before: [String] = Array(plain[..<first])
+            if before.contains("معني") { return nil }
+            if first > 0, ["شنو", "ماذا", "هل", "كيف", "ليش",
+                           "لماذا"].contains(plain[first - 1]) {
+                return nil
+            }
+            let reportWords: Set<String> = ["قال", "يقول", "قالوا",
+                                            "قلت", "يقولون"]
+            for index in before.indices
+            where reportWords.contains(before[index])
+                && first - index <= 3 {
+                return nil
+            }
+        }
+        // مقطع ما بعد علامة، حتى العلامة التالية إن وجدت.
+        func segment(after index: Int) -> [String] {
+            var end = words.count
+            for marker in markers where marker > index {
+                end = marker
+                break
+            }
+            return Array(words[(index + 1)..<end])
+        }
+        func plainSegment(after index: Int) -> [String] {
+            segment(after: index).map { LibraryStore.normalized($0) }
+        }
+        func finish(_ intended: [String]) -> String?? {
+            let joined = intended.joined(separator: " ")
+                .trimmingCharacters(in: .whitespaces)
+            if joined.isEmpty || ["هذا", "هذه", "ذلك"].contains(
+                LibraryStore.normalized(joined)) {
+                return .some(nil) // تصحيح بلا مقصود: اسأل ولا تخمن
+            }
+            return .some(joined)
+        }
+        // «بس/لكن/بل» داخل مقطع: ما بعدها إما سؤال رئيس بعد
+        // تمهيد، أو بديل مثبت عن منفي («لا أقصد الخمر بس
+        // الموسيقى»). يرجع موضعها إن وجدت.
+        func pivot(in segmentPlain: [String]) -> Int? {
+            for index in segmentPlain.indices
+            where ["بس", "لكن", "بل"].contains(segmentPlain[index]) {
+                return index
+            }
+            return nil
+        }
+        if let last = affirmed.last {
+            var intended = segment(after: last)
+            var intendedPlain = plainSegment(after: last)
+            // «قصدي يعني كذا»: يعني شرح لا موضوع.
+            if intendedPlain.first == "يعني" {
+                intended = Array(intended.dropFirst())
+                intendedPlain = Array(intendedPlain.dropFirst())
+            }
+            // «قصدي مو الخمر»: موضوع منفي وحده، فاسأل؛ وإن
+            // جاء بديل بعد «بس» فهو المقصود.
+            if let head = intendedPlain.first,
+               ["مو", "موش", "ليس"].contains(head) {
+                if let at = pivot(in: intendedPlain) {
+                    return finish(Array(intended[(at + 1)...]))
+                }
+                return .some(nil)
+            }
+            return finish(intended)
+        }
+        // منفي فقط: استثناء مثبت («ما أقصد إلا الموسيقى») أو
+        // بديل بعد «بس»، أو تمهيد اعتذار قبل سؤال فيمر عادياً،
+        // وإلا سؤال عن المقصود ولا معالجة للمنفي.
+        guard let last = negated.last else { return nil }
+        let intended = segment(after: last)
+        let intendedPlain = plainSegment(after: last)
+        if let head = intendedPlain.first,
+           head == "الا" || head == "غير" {
+            return finish(Array(intended.dropFirst()))
+        }
+        if let at = pivot(in: intendedPlain), at + 1 < intended.count {
+            let afterPlain = Array(intendedPlain[(at + 1)...])
+            if let head = afterPlain.first,
+               ["شنو", "ماذا", "هل", "كيف", "ليش", "لماذا"]
+                   .contains(head) {
+                return nil
+            }
+            return finish(Array(intended[(at + 1)...]))
+        }
+        return .some(nil)
+    }
+
+    /// مواضع عبارات أمر مُثبتة فعلاً: مطابقة كلمات لا جزئية داخل
+    /// كلمة، ونفي في الكلمتين قبلها («لا أريد جواب قصير/مو
+    /// باللهجة») يلغيها، وسؤال معنى قبلها («شنو يعني امسح
+    /// ذاكرتك/ما معنى اختصر/كيف اختصر») ذكرٌ لا أمر فلا يُنفذ.
+    /// بلا هذا كان النفي يحفظ التفضيل المعاكس، وسؤال المعنى
+    /// يمسح الذاكرة أو يحفظ حقيقة لم يطلبها.
+    static func affirmedCommands(
+        normalized: String, phrases: [[String]]
+    ) -> [(index: Int, phrase: Int)] {
+        let words = SheikhDialogue.words(normalized)
+        let negators: Set<String> = ["لا", "ما", "مو", "موش", "ليس",
+                                     "بدون", "بلا", "ابدا", "ولا"]
+        let mention: Set<String> = ["شنو", "هل", "كيف", "ليش",
+                                    "لماذا", "ماذا", "معني"]
+        var found: [(index: Int, phrase: Int)] = []
+        for (phraseIndex, phrase) in phrases.enumerated()
+        where !phrase.isEmpty && phrase.count <= words.count {
+            for start in 0...(words.count - phrase.count) {
+                var matches = true
+                for offset in phrase.indices {
+                    var word = words[start + offset]
+                    if offset == 0, word.count > 2,
+                       word.hasPrefix("و") || word.hasPrefix("ف") {
+                        word = String(word.dropFirst())
+                    }
+                    if !word.hasPrefix(phrase[offset]) {
+                        matches = false; break
+                    }
+                }
+                guard matches else { continue }
+                if words[..<start].contains(where: {
+                    mention.contains($0)
+                }) { continue }
+                var negated = false
+                let beforeStart = max(0, start - 2)
+                for index in beforeStart..<start
+                where negators.contains(words[index]) {
+                    if index + 1 == start {
+                        negated = true
+                    } else {
+                        // نفي بفاصل كلمة لا يلغي إلا إن كان الفاصل
+                        // فعل طلب («لا أريد جواب قصير/لا تكلمني
+                        // بالفصحى»)؛ أما «مو باللهجة، بالفصحى»
+                        // فالفاصل هو البديل المنفي نفسه، والمثبت
+                        // بعده يبقى مثبتاً، و«لا بأس» إباحة.
+                        let between = words[index + 1]
+                        let requestWords: Set<String> = [
+                            "اريد", "اريدك", "لازم", "يحتاج",
+                            "احتاج", "يكون", "يصير", "تصير",
+                        ]
+                        if requestWords.contains(between)
+                            || (between.hasPrefix("ت")
+                                && between.count > 2) {
+                            negated = true
+                        }
+                    }
+                }
+                if !negated {
+                    found.append((index: start, phrase: phraseIndex))
+                }
+            }
+        }
+        return found
     }
 
     static func preferenceIntent(normalized: String) -> String? {
-        let rules: [(String, String)] = [
-            ("جواب قصير", "جواب مختصر قصير"),
-            ("جواب مختصر", "جواب مختصر قصير"),
-            ("اختصر", "جواب مختصر قصير"),
-            ("جواب طويل", "جواب مفصل طويل"),
-            ("فصل اكثر", "جواب مفصل طويل"),
-            ("باللهجه", "الكلام باللهجة العراقية"),
-            ("بالفصحي", "الكلام بالفصحى"),
-            ("اذكر المصدر دائما", "ذكر المصدر دائماً"),
-            ("دائما اذكر المصدر", "ذكر المصدر دائماً"),
+        let rules: [([String], String)] = [
+            (["جواب", "قصير"], "جواب مختصر قصير"),
+            (["جواب", "مختصر"], "جواب مختصر قصير"),
+            (["اختصر"], "جواب مختصر قصير"),
+            (["جواب", "طويل"], "جواب مفصل طويل"),
+            (["فصل", "اكثر"], "جواب مفصل طويل"),
+            (["باللهجه"], "الكلام باللهجة العراقية"),
+            (["بالفصحي"], "الكلام بالفصحى"),
+            (["اذكر", "المصدر", "دائما"], "ذكر المصدر دائماً"),
+            (["دائما", "اذكر", "المصدر"], "ذكر المصدر دائماً"),
         ]
-        for (needle, value) in rules where normalized.contains(needle) {
-            return value
+        // آخر تفضيل مثبت بترتيب الكلام يحسم التصحيح: «مو
+        // باللهجة، بالفصحى» فصحى، و«بالفصحى مو باللهجة» فصحى
+        // أيضاً لأن المنفي لا يدخل أصلاً.
+        let affirmed = affirmedCommands(
+            normalized: normalized, phrases: rules.map { $0.0 })
+        var best: (index: Int, phrase: Int)? = nil
+        for candidate in affirmed {
+            if let current = best {
+                if candidate.index > current.index
+                    || (candidate.index == current.index
+                        && rules[candidate.phrase].0.count
+                            > rules[current.phrase].0.count) {
+                    best = candidate
+                }
+            } else {
+                best = candidate
+            }
         }
-        return nil
+        guard let best else { return nil }
+        return rules[best.phrase].1
     }
 
     // MARK: تفكيك مركّب ومقارنة وشرط ونفي
@@ -1015,9 +1274,14 @@ enum SheikhMind {
     /// كما قالها، لا استنتاج مني عن حياته.
     static func rememberFact(normalized: String,
                              original: String) -> String? {
-        let markers = ["تذكر ان", "تذكر اني", "احفظ ان", "سجل ان",
-                       "خلي ببالك ان", "تذكر هذا"]
-        guard markers.contains(where: { normalized.contains($0) })
+        let markers: [[String]] = [["تذكر", "ان"], ["تذكر", "اني"],
+                                   ["احفظ", "ان"], ["سجل", "ان"],
+                                   ["خلي", "ببالك", "ان"],
+                                   ["تذكر", "هذا"]]
+        // أمر مثبت فقط: «شنو يعني تذكر أني…» سؤال معنى لا حفظ،
+        // و«لا تتذكر أني…» نفي لا أمر.
+        guard !affirmedCommands(normalized: normalized,
+                                phrases: markers).isEmpty
         else { return nil }
         let words = original.components(
             separatedBy: CharacterSet.whitespacesAndNewlines)
@@ -1039,15 +1303,20 @@ enum SheikhMind {
 
     /// نسيان صريح بأمره وحده: تفضيلاته أو ذاكرة المحادثة كلها.
     static func forgetIntent(normalized: String) -> String? {
-        if normalized.contains("انس تفضيلاتي")
-            || normalized.contains("امسح تفضيلاتي") {
+        // أمر مثبت فقط: «شنو يعني امسح ذاكرتك» سؤال معنى لا
+        // مسح، و«مو انس تفضيلاتي، امسح ذاكرتك» المنفي لا يقدم
+        // على المثبت. التفضيلات وحدها أضيق فتتقدم عند إثباتها.
+        let phrases: [[String]] = [["انس", "تفضيلاتي"],
+                                   ["امسح", "تفضيلاتي"],
+                                   ["امسح", "ذاكرتك"],
+                                   ["انس", "كل", "شي"],
+                                   ["انس", "محادثتنا"]]
+        let affirmed = affirmedCommands(normalized: normalized,
+                                        phrases: phrases)
+        if affirmed.contains(where: { $0.phrase <= 1 }) {
             return "preferences"
         }
-        if normalized.contains("امسح ذاكرتك")
-            || normalized.contains("انس كل شي")
-            || normalized.contains("انس محادثتنا") {
-            return "all"
-        }
+        if !affirmed.isEmpty { return "all" }
         return nil
     }
 
