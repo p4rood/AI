@@ -201,6 +201,15 @@ final class AppModel: ObservableObject {
         }
     }
     @Published private(set) var visibleElementIDs: [String] = []
+    /// مفتاح بحث الويب الدائم: إغلاقه يعني لا طلب Tavily إطلاقاً،
+    /// والجواب من العقل والكتب فقط. الافتراضي مشغّل حتى يغلقه.
+    @Published var webSearchEnabled: Bool =
+        UserDefaults.standard.object(forKey: "sheikh.webSearchEnabled") as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(webSearchEnabled,
+                                      forKey: "sheikh.webSearchEnabled")
+        }
+    }
 
     // MARK: سجل الحالة المركزي
 
@@ -303,10 +312,9 @@ final class AppModel: ObservableObject {
         // المحادثة والكيبورد والصوت حاضرون فوراً ولا ينتظرونها.
         let quranStore = quran
         let libraryStore = store
-        Task {
-            await quranStore.ensureLoaded()
-            await libraryStore.syncLibraryAutomatically()
-        }
+        // متوازيان: بطء القرآن أو فشله لا يحجب تنزيل الكتب أبداً.
+        Task { await quranStore.ensureLoaded() }
+        Task { await libraryStore.syncLibraryAutomatically() }
         // تعلّم النواة من كتبه المحمّلة والتطبيق مفتوح وخامل
         // فقط، بدفعات صغيرة وتقدم ظاهر في الإعدادات.
         Task { [weak self] in
@@ -538,6 +546,27 @@ final class AppModel: ObservableObject {
                     speakAnswer: speakAnswer)
             }
             return
+        }
+
+        // أمر مفتاح الويب صريح قبل كل توجيه.
+        if value.contains("الويب") || value.contains("النت")
+            || value.contains("الانترنت") {
+            let offWords: [String] = ["اوقف", "وقف", "عطل", "اطف", "الغ"]
+            let onWords: [String] = ["شغل", "فعل", "افتح البحث"]
+            if offWords.contains(where: { value.contains($0) }) {
+                webSearchEnabled = false
+                await replyDialogue(
+                    "تم يا شيخ. أوقفت بحث الويب نهائياً حتى تشغّله من الإعدادات أو تقول «شغّل بحث الويب». أجيبك الآن من عقلي وكتبك فقط، ولا طلب Tavily إطلاقاً.",
+                    speakAnswer: speakAnswer)
+                return
+            }
+            if onWords.contains(where: { value.contains($0) }) {
+                webSearchEnabled = true
+                await replyDialogue(
+                    "تم يا شيخ. شغّلت بحث الويب للوقائع فقط؛ الدين يبقى من القرآن وكتبك، وإن فشل الويب رجعت لكتبك فوراً.",
+                    speakAnswer: speakAnswer)
+                return
+            }
         }
 
         // هوية وحارس: طلب سب أو لعن أو طعن أو سخرية من الصحابة
@@ -1439,6 +1468,11 @@ final class AppModel: ObservableObject {
                         variants: [String]? = nil,
                         includeDomains: [String]? = nil,
                         excludeDomains: [String]? = nil) async -> WebSearchOutcome {
+        if !webSearchEnabled {
+            var outcome = WebSearchOutcome()
+            outcome.failures.append("بحث الويب متوقف بأمرك من الإعدادات")
+            return outcome
+        }
         // بوابة ثانية: كيان منع المستخدم بحثه لا يصل إلى
         // Tavily ولا إلى كاش خارجي من أي مسار.
         if SheikhEntityPolicy.isBlocked(query)
@@ -1467,7 +1501,22 @@ final class AppModel: ObservableObject {
             LibraryStore.normalized(original))
         isAnswering = true
         defer { isAnswering = false; activity = nil }
+        if !webSearchEnabled {
+            note("بحث الويب متوقف بأمرك يا شيخ، فلا Tavily إطلاقاً. أبحث في كتبك المحلية:")
+            await answer(original, speakAnswer: speakAnswer)
+            return
+        }
         let outcome = await searchExternal(query, deep: true)
+        // فشل الويب أو فراغه لا يحجب الجواب المحلي أبداً:
+        // تنبيه قصير ثم بحث الكتب نفسه باقتباس ومرجع أو «لم أجده».
+        if outcome.records.isEmpty {
+            let why: String = outcome.failures.isEmpty
+                ? "لم يرجع الويب بنتيجة كافية"
+                : outcome.failures.joined(separator: "؛ ")
+            note("الويب تعذّر يا شيخ (\(why))، فلا أقف عنده. أبحث في كتبك المحلية الآن:")
+            await answer(original, speakAnswer: speakAnswer)
+            return
+        }
         var passages: [DisplayPassage] = []
         let religious = WebIntent.hasReligiousGuard(LibraryStore.normalized(original))
         if religious {
@@ -2883,7 +2932,7 @@ final class AppModel: ObservableObject {
         if passages.isEmpty {
             messages.append(ChatMessage(
                 isUser: false,
-                text: "يا شيخ، لم أجده في مكتبتك. لن أخترع جواباً من خارجها. جرّب كلمات أقرب للفظ الكتب أو حدد الموضوع، وإن قصدت غيره قل «لا أقصد هذا، قصدي كذا».",
+                text: "يا شيخ، لم أجده في مكتبتك. \(store.libraryStateText) لن أخترع جواباً من خارجها. جرّب كلمات أقرب للفظ الكتب أو حدد الموضوع، وإن قصدت غيره قل «لا أقصد هذا، قصدي كذا».",
                 hostilePassages: hostile))
             memory.recordAssistant("لم أجده في مكتبتك: \(query)")
             saveMemory()

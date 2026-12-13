@@ -360,7 +360,19 @@ final class LibraryStore: ObservableObject {
     @Published private(set) var explicitlyDeleted: Set<String> = []
     /// حالة مزامنة المكتبة الظاهرة: تقدم وملخص وفشل معلن.
     @Published private(set) var syncStatus: String?
-    private var syncing = false
+    @Published private(set) var isSyncing = false
+    /// حالة المكتبة بلغة واضحة: مثبت من متاح، ومزامنة أو فشل.
+    var libraryStateText: String {
+        var available: Int = 0
+        for book in Catalog.books
+        where book.id != "quran-tanzil" && !book.isBlocked {
+            available += 1
+        }
+        var text: String = "المكتبة: مثبت \(installed.count) من \(available) كتاباً متاحاً."
+        if isSyncing { text += " المزامنة جارية الآن في الخلفية." }
+        if let syncStatus { text += " " + syncStatus }
+        return text
+    }
 
     private var documents: URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -540,9 +552,9 @@ final class LibraryStore: ObservableObject {
     }
 
     private func runSync(includeDeleted: Bool, automatic: Bool) async {
-        guard !syncing else { return }
-        syncing = true
-        defer { syncing = false }
+        guard !isSyncing else { return }
+        isSyncing = true
+        defer { isSyncing = false }
         let plan = LibrarySyncPlanner.plan(
             books: Catalog.books,
             installed: Set(installed.keys),
@@ -557,13 +569,19 @@ final class LibraryStore: ObservableObject {
             }
             return
         }
+        // الأساسية الصغيرة أولاً حتى يجيب من كتب حقيقية بسرعة،
+        // لا أن يبدأ بالطبري وفتح الباري الضخمين فيبدو فارغاً.
+        let priority: [String] = ["wasitiyah", "tawhid", "bukhari", "muslim"]
+        var queue: [String] = []
+        for id in priority where plan.queue.contains(id) { queue.append(id) }
+        for id in plan.queue where !priority.contains(id) { queue.append(id) }
         var done = 0
-        let outcome = await LibrarySyncPlanner.runQueue(plan.queue) { id in
+        let outcome = await LibrarySyncPlanner.runQueue(queue) { id in
             guard let book = Catalog.books.first(where: { $0.id == id })
             else { return false }
             done += 1
             self.syncStatus = "مزامنة المكتبة: \(book.title) "
-                + "(\(done) من \(plan.queue.count))… أول مرة تحتاج "
+                + "(\(done) من \(queue.count))… أول مرة تحتاج "
                 + "اتصالاً وقد تطول، والمحادثة تعمل أثناءها."
             return await self.install(book, explicit: !automatic)
         }
