@@ -3141,9 +3141,112 @@ enum SheikhMind {
         let matched: [String]
         /// درجة إعادة الترتيب العصبية: تغطية + تشابه تضمين.
         var neuralScore: Double = 0
+        /// مخطط كلاود، مرحلة 1: إشارات مسارات مستقلة تدمج
+        /// بترتيب متبادل RRF، لا درجة خام واحدة تخفي سبب الفوز.
+        var retrievalOrder: Int = 0
+        var headingCoverage: Double = 0
+        var exactPhrase: Bool = false
+        var rrfScore: Double = 0
+        var lanes: [String] = []
+        /// تفاصيل كلاود، قسم 4: مرتّب ميزات خطي فوق RRF.
+        /// قرب ألفاظ السؤال في نافذة واحدة، وصيغة حكم قريبة
+        /// منها، فيتقدم الحاسم على المشابه المتناثر لفظاً.
+        var proximity: Double = 0
+        var rulingFormula: Bool = false
+        var featureScore: Double = 0
         var confidence: String {
             coverage >= 0.8 ? "عالية" : coverage >= 0.5 ? "متوسطة" : "ضعيفة"
         }
+    }
+
+    enum SufficiencyDecision: String, Codable, Sendable {
+        case answer, searchMore, abstain
+    }
+
+    struct Sufficiency: Codable, Sendable, Equatable {
+        let score: Double
+        let decision: SufficiencyDecision
+        let topCoverage: Double
+        let sourceCount: Int
+        let exactPhrase: Bool
+    }
+
+    /// أثر تشغيل استرجاع محلي للقياس والتشخيص: معرفات ومسارات
+    /// وقرار، بلا نص كتاب وبلا إرسال خارج الجهاز.
+    struct RetrievalTrace: Codable, Sendable, Equatable {
+        let query: String
+        let candidateCount: Int
+        let selectedIDs: [String]
+        let laneCounts: [String: Int]
+        let sufficiency: Sufficiency
+    }
+
+    @MainActor static var lastRetrievalTrace: RetrievalTrace?
+
+    /// دمج ترتيب متبادل موزون. كل مسار قائمة معرفات مرتبة؛
+    /// غياب مقطع من مسار لا يعاقبه بدرجة خام مخترعة.
+    static func reciprocalRankFusion(
+        _ lanes: [(name: String, weight: Double, ids: [String])],
+        constant: Double = 60
+    ) -> [String: (score: Double, lanes: [String])] {
+        var result: [String: (score: Double, lanes: [String])] = [:]
+        for lane in lanes {
+            var seen: Set<String> = []
+            for (index, id) in lane.ids.enumerated()
+            where seen.insert(id).inserted {
+                var item = result[id] ?? (score: 0.0, lanes: [String]())
+                item.score += lane.weight / (constant + Double(index + 1))
+                item.lanes.append(lane.name)
+                result[id] = item
+            }
+        }
+        return result
+    }
+
+    static func sufficiency(_ ranked: [RankedEvidence]) -> Sufficiency {
+        guard let top = ranked.max(by: { $0.coverage < $1.coverage })
+        else {
+            return Sufficiency(score: 0, decision: .abstain,
+                               topCoverage: 0, sourceCount: 0,
+                               exactPhrase: false)
+        }
+        let sources = Set(ranked.map { $0.passage.bookID }).count
+        let exact = ranked.contains { $0.exactPhrase }
+        let diversity = min(1.0, Double(sources) / 3.0)
+        let score = min(1.0, 0.72 * top.coverage
+                        + 0.13 * diversity
+                        + (exact ? 0.15 : 0.0))
+        let decision: SufficiencyDecision
+        if top.coverage < 0.34 && !exact {
+            decision = .abstain
+        } else if top.coverage < 0.67 || score < 0.62 {
+            decision = .searchMore
+        } else {
+            decision = .answer
+        }
+        return Sufficiency(score: score, decision: decision,
+                           topCoverage: top.coverage,
+                           sourceCount: sources, exactPhrase: exact)
+    }
+
+    /// مدقق اقتباس ومصدر: ديني موثوق فقط، معرفات ومرجع كاملة،
+    /// والمقتطف المعروض جزء حرفي من النص الكامل إن وجد. علامة
+    /// الحذف الطرفية وحدها ليست من الاقتباس.
+    static func verifiedQuote(_ passage: DisplayPassage) -> Bool {
+        guard passage.category == .trusted,
+              !passage.id.isEmpty, !passage.bookID.isEmpty,
+              !passage.bookTitle.isEmpty, !passage.locator.isEmpty,
+              !passage.text.isEmpty,
+              passage.bookID != "web", passage.bookID != "tavily"
+        else { return false }
+        guard let full = passage.fullText, !full.isEmpty else {
+            return true
+        }
+        var shown = passage.text
+        while shown.hasPrefix("…") { shown.removeFirst() }
+        while shown.hasSuffix("…") { shown.removeLast() }
+        shown = shown.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !shown.isEmpty && full.contains(shown)
     }
 
     @MainActor
@@ -3154,7 +3257,7 @@ enum SheikhMind {
         let neural = SheikhNeural.shared
         let queryEmbedding = neural.embedding(of: query)
         var scored: [RankedEvidence] = []
-        for passage in passages {
+        for (retrievalOrder, passage) in passages.enumerated() {
             // تجريد بحثي ينزع حركات القرآن أيضاً، فتطابق الآية
             // كلمات السؤال؛ المعروض حرفي لا يمس.
             // التغطية من النص وحده وبمطابقة مرساة: العنوان
@@ -3183,10 +3286,150 @@ enum SheikhMind {
                                             passageEmbedding),
                 isQuran: passage.bookID == "quran-tanzil",
                 lengthNorm: Double(min(passage.text.count, 700)) / 700)
-            scored.append(RankedEvidence(passage: passage,
-                                         coverage: coverage,
-                                         matched: matched,
-                                         neuralScore: neuralScore))
+            let heading = QuranText.searchNormalized(passage.heading)
+            let headingWords = PrivateBrain.haystackWords(
+                heading, groups: groups)
+            let headingHits = groups.filter { group in
+                group.contains {
+                    PrivateBrain.formMatches($0, in: heading,
+                                             words: headingWords)
+                }
+            }.count
+            let headingCoverage = groups.isEmpty ? 0.0
+                : Double(headingHits) / Double(groups.count)
+            let textWords = LibraryStore.normalized(passage.text)
+                .components(separatedBy: CharacterSet.alphanumerics.inverted)
+                .filter { !$0.isEmpty }
+            var exact = false
+            if tokens.count >= 2 && textWords.count >= tokens.count {
+                for start in 0...(textWords.count - tokens.count) {
+                    if Array(textWords[start..<(start + tokens.count)])
+                        == tokens {
+                        exact = true
+                        break
+                    }
+                }
+            }
+            // مواضع كل مجموعة سؤال بصيغة كلمة كاملة، لأصغر
+            // نافذة تجمع المجموعات الواقعة؛ صيغة حكم بعيدة عن
+            // الموضوع بأكثر من اثنتي عشرة كلمة لا تحسمه.
+            var groupPositions: [[Int]] = []
+            for group in groups {
+                let forms: Set<String> = Set(group)
+                var positions: [Int] = []
+                for (position, word) in textWords.enumerated()
+                where forms.contains(word) {
+                    positions.append(position)
+                }
+                if !positions.isEmpty { groupPositions.append(positions) }
+            }
+            var proximity: Double = 0
+            if groupPositions.count == 1 {
+                proximity = 1.0
+            } else if groupPositions.count > 1 {
+                var bestSpan: Int = textWords.count
+                for anchor in groupPositions[0] {
+                    var low: Int = anchor
+                    var high: Int = anchor
+                    for positions in groupPositions.dropFirst() {
+                        var nearest: Int = positions[0]
+                        for position in positions
+                        where abs(position - anchor)
+                            < abs(nearest - anchor) {
+                            nearest = position
+                        }
+                        low = min(low, nearest)
+                        high = max(high, nearest)
+                    }
+                    bestSpan = min(bestSpan, high - low + 1)
+                }
+                let extra: Int = max(0, bestSpan - groupPositions.count)
+                proximity = 1.0 / (1.0 + Double(extra) / 8.0)
+            }
+            let rulingWords: Set<String> = [
+                "يجوز", "يحرم", "حرام", "حلال", "يجب", "واجب",
+                "يبطل", "باطل", "مكروه", "مباح", "فرض", "ممنوع",
+            ]
+            var ruling: Bool = false
+            let matchedPositions: [Int] = groupPositions.flatMap { $0 }
+            for (position, word) in textWords.enumerated()
+            where rulingWords.contains(word) {
+                for matchedPosition in matchedPositions
+                where abs(position - matchedPosition) <= 12 {
+                    ruling = true
+                }
+            }
+            var evidence = RankedEvidence(
+                passage: passage, coverage: coverage, matched: matched,
+                neuralScore: neuralScore, retrievalOrder: retrievalOrder,
+                headingCoverage: headingCoverage, exactPhrase: exact)
+            evidence.proximity = proximity
+            evidence.rulingFormula = ruling
+            scored.append(evidence)
+        }
+        // مسارات هجينة مستقلة: تغطية لفظية، تضمين خاص، ترتيب
+        // الاسترجاع الأصلي، عنوان، وعبارة متتابعة دقيقة.
+        let lexical = scored.sorted {
+            $0.coverage != $1.coverage
+                ? $0.coverage > $1.coverage
+                : $0.retrievalOrder < $1.retrievalOrder
+        }.map { $0.passage.id }
+        let embedded = scored.sorted {
+            $0.neuralScore != $1.neuralScore
+                ? $0.neuralScore > $1.neuralScore
+                : $0.retrievalOrder < $1.retrievalOrder
+        }.map { $0.passage.id }
+        let retrieved = scored.sorted {
+            $0.retrievalOrder < $1.retrievalOrder
+        }.map { $0.passage.id }
+        let headings = scored.filter { $0.headingCoverage > 0 }.sorted {
+            $0.headingCoverage != $1.headingCoverage
+                ? $0.headingCoverage > $1.headingCoverage
+                : $0.retrievalOrder < $1.retrievalOrder
+        }.map { $0.passage.id }
+        let exactIDs = scored.filter { $0.exactPhrase }
+            .map { $0.passage.id }
+        let laneList: [(name: String, weight: Double, ids: [String])] = [
+            (name: "lexical", weight: 2.0, ids: lexical),
+            (name: "embedding", weight: 1.0, ids: embedded),
+            (name: "retrieval", weight: 1.0, ids: retrieved),
+            (name: "heading", weight: 0.7, ids: headings),
+            (name: "exact", weight: 1.5, ids: exactIDs),
+        ]
+        let fused = reciprocalRankFusion(laneList)
+        for index in scored.indices {
+            if let item = fused[scored[index].passage.id] {
+                scored[index].rrfScore = item.score
+                scored[index].lanes = item.lanes
+            }
+        }
+        // أوزان ابتدائية من تفاصيل قسم 4، تضبط لاحقاً على بنك
+        // كتب فعلية لا على هذا المختبر: تغطية 1.5، قرب 0.8،
+        // عنوان 1.2، عبارة دقيقة 1.5، صيغة حكم 0.6، وRRF
+        // مطبع 1.0. الدرجة العصبية الخام داخلة في مسار RRF
+        // أصلاً فلا تعاد بلا مقياس معلوم. صيغة الحكم لا ترفع
+        // إلا سؤال حكم صريح اللفظ.
+        let queryWords: Set<String> = Set(
+            LibraryStore.normalized(query)
+                .components(separatedBy: CharacterSet.alphanumerics.inverted)
+                .filter { !$0.isEmpty })
+        let rulingQueryWords: Set<String> = [
+            "حكم", "يجوز", "حلال", "حرام", "يجب", "واجب",
+            "يبطل", "مكروه", "مباح", "يصير", "مسموح", "ممنوع",
+        ]
+        let wantsRuling: Bool = !queryWords
+            .intersection(rulingQueryWords).isEmpty
+        var maxRRF: Double = 0
+        for item in scored { maxRRF = max(maxRRF, item.rrfScore) }
+        for index in scored.indices {
+            let item = scored[index]
+            var score: Double = 1.5 * item.coverage
+            score += 0.8 * item.proximity
+            score += 1.2 * item.headingCoverage
+            if item.exactPhrase { score += 1.5 }
+            if wantsRuling && item.rulingFormula { score += 0.6 }
+            if maxRRF > 0 { score += item.rrfScore / maxRRF }
+            scored[index].featureScore = score
         }
         scored.sort {
             // القرآن مصدر الدين الأول: آياته تتقدم الكتب، وبينها
@@ -3194,11 +3437,11 @@ enum SheikhMind {
             let firstQuran = $0.passage.bookID == "quran-tanzil"
             let secondQuran = $1.passage.bookID == "quran-tanzil"
             if firstQuran != secondQuran { return firstQuran }
-            if $0.neuralScore != $1.neuralScore {
-                return $0.neuralScore > $1.neuralScore
+            if $0.featureScore != $1.featureScore {
+                return $0.featureScore > $1.featureScore
             }
             if $0.coverage != $1.coverage { return $0.coverage > $1.coverage }
-            return $0.matched.count > $1.matched.count
+            return $0.retrievalOrder < $1.retrievalOrder
         }
         // إزالة التكرار الحرفي فقط: معرف واحد أو نص مطبع كامل
         // واحد. التشابه أو وحدة البداية كانا يحذفان مقطعاً يختلف
@@ -3239,11 +3482,17 @@ enum SheikhMind {
         for item in unique.sorted(by: {
             $0.coverage != $1.coverage
                 ? $0.coverage > $1.coverage
-                : $0.neuralScore > $1.neuralScore
+                : $0.featureScore > $1.featureScore
         }) where keptIDs.count < limit {
             keptIDs.insert(item.passage.id)
         }
         let kept = unique.filter { keptIDs.contains($0.passage.id) }
+        var laneCounts: [String: Int] = [:]
+        for lane in laneList { laneCounts[lane.name] = lane.ids.count }
+        lastRetrievalTrace = RetrievalTrace(
+            query: query, candidateCount: passages.count,
+            selectedIDs: kept.map { $0.passage.id },
+            laneCounts: laneCounts, sufficiency: sufficiency(kept))
         return (kept, max(0, unique.count - kept.count))
     }
 
@@ -3255,10 +3504,8 @@ enum SheikhMind {
             let passage = item.passage
             // أرضية صلة: صفر تغطية نص لا يصير جواباً ولا يمنع
             // قول «لم أجده» لمجرد دخوله من فهرس أو استعلام خطة.
-            guard passage.category == .trusted,
+            guard verifiedQuote(passage),
                   item.coverage > 0,
-                  !passage.id.isEmpty, !passage.text.isEmpty,
-                  !passage.locator.isEmpty,
                   !seen.contains(passage.id) else { return false }
             seen.insert(passage.id)
             return true

@@ -2897,7 +2897,9 @@ final class AppModel: ObservableObject {
             LibraryStore.normalized(query))
         let hadVerdict = SheikhDirectAnswer.hasVerdict(
             query: query, ranked: ranked)
+        let firstSufficiency = SheikhMind.sufficiency(ranked)
         let weak = ranked.isEmpty
+            || firstSufficiency.decision != .answer
             || (intentEarly == .question && !hadVerdict)
         if weak, !ordered.rest.isEmpty {
             activity = .executing(
@@ -2909,16 +2911,24 @@ final class AppModel: ObservableObject {
                 SheikhMind.rank(trusted, query: query, cap: 8).ranked)
             let nowVerdict = SheikhDirectAnswer.hasVerdict(
                 query: query, ranked: retryRanked)
+            let retrySufficiency = SheikhMind.sufficiency(retryRanked)
             if SheikhThinker.acceptRetry(
                 wasEmpty: ranked.isEmpty, hadVerdict: hadVerdict,
                 nowEmpty: retryRanked.isEmpty,
-                nowVerdict: nowVerdict) {
+                nowVerdict: nowVerdict)
+                || retrySufficiency.score > firstSufficiency.score {
                 ranked = retryRanked
             } else {
                 trusted = trustedBefore
                 seenIDs = seenBefore
             }
             activity = .verifying
+        }
+        // كفاية مخطط كلاود: صلة عابرة دون العتبة وبلا لفظ
+        // حسم لا تصير جواباً واثقاً بعد الجولة التصحيحية.
+        if SheikhMind.sufficiency(ranked).decision == .abstain,
+           !SheikhDirectAnswer.hasVerdict(query: query, ranked: ranked) {
+            ranked = []
         }
         activity = .executing("أفحص خانة الكتب المعادية للتحذير…")
         let hostile = await store.search(query, category: .hostile)
