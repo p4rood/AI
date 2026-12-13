@@ -976,6 +976,13 @@ struct SheikhExternalFact: Codable, Identifiable {
     var fetchedAt = Date()
     var validUntil: Date?
     var superseded = false
+    /// قياس ادعاء خارجي إلى قرآن المستخدم وكتبه وحدهما:
+    /// وافقت/خالفت/لم يثبت/لم أجده، ومرجع الدليل الكامل
+    /// وتاريخ القياس. اختيارية لتوافق ملفات قبل هذا الحقل،
+    /// ولا تجعل الادعاء عقيدة ولا دليلاً أبداً.
+    var verdict: String?
+    var evidenceRef: String?
+    var measuredAt: Date?
 }
 
 @MainActor
@@ -1046,6 +1053,103 @@ final class SheikhExternalMemory {
         return result
     }
 
+    /// حفظ ادعاء خارجي (جماعة أو مقطع أو شبهة) في الذاكرة
+    /// المعزولة مع حكم قياسه إلى كتب المستخدم ودليله، بلا
+    /// أن ينسخ ادعاءات أخرى للموضوع نفسه وبلا دخول الفهرس
+    /// الديني أو الأوزان أو الاقتباسات. التكرار نفسه يحدّث
+    /// حكمه وتاريخ قياسه فقط.
+    func rememberClaim(subject: String, predicate: String,
+                       value: String, sourceTitle: String,
+                       sourceURL: String, publishedDate: String?,
+                       verdict: String, evidenceRef: String) {
+        let key = LibraryStore.normalized(
+            subject + "|" + predicate + "|" + value)
+        for index in facts.indices where !facts[index].superseded {
+            let fact = facts[index]
+            let factKey = LibraryStore.normalized(
+                fact.subject + "|" + fact.predicate + "|" + fact.value)
+            if factKey == key {
+                facts[index].verdict = verdict
+                facts[index].evidenceRef = evidenceRef
+                facts[index].measuredAt = Date()
+                persist()
+                return
+            }
+        }
+        var fact = SheikhExternalFact(
+            subject: subject, predicate: predicate,
+            value: String(value.prefix(400)),
+            sourceTitle: sourceTitle, sourceURL: sourceURL,
+            publishedDate: publishedDate,
+            validUntil: Calendar.current.date(
+                byAdding: .day, value: 365, to: Date()))
+        fact.verdict = verdict
+        fact.evidenceRef = evidenceRef
+        fact.measuredAt = Date()
+        facts.append(fact)
+        facts = Array(facts.suffix(400))
+        persist()
+    }
+
+    /// ادعاءات محفوظة لم تُقس بعد أو قدم قياسها عن ثلاثين
+    /// يوماً، الأقدم أولاً، ليعيد محرك الخمول قياسها إلى
+    /// الكتب الحالية (قد تكون كتب أضيفت بعد القياس الأول).
+    func pendingRemeasure(limit: Int = 1) -> [SheikhExternalFact] {
+        let cutoff = Date().addingTimeInterval(-30 * 86_400)
+        let pending = facts.filter { fact in
+            guard !fact.superseded,
+                  fact.predicate.hasPrefix("ادعاء") else {
+                return false
+            }
+            guard let measuredAt = fact.measuredAt else {
+                return true
+            }
+            return measuredAt < cutoff
+        }
+        let ordered = pending.sorted {
+            ($0.measuredAt ?? $0.fetchedAt)
+                < ($1.measuredAt ?? $1.fetchedAt)
+        }
+        return Array(ordered.prefix(limit))
+    }
+
+    func updateVerdict(id: UUID, verdict: String,
+                       evidenceRef: String) {
+        for index in facts.indices where facts[index].id == id {
+            facts[index].verdict = verdict
+            facts[index].evidenceRef = evidenceRef
+            facts[index].measuredAt = Date()
+            persist()
+            return
+        }
+    }
+
+    /// إحصاء حقيقي للذاكرة الخارجية المعزولة لعرضه في
+    /// الإعدادات: ادعاءات محفوظة وأحكام قياسها إلى الكتب.
+    var summaryText: String {
+        var claims = 0
+        var agreed = 0
+        var disagreed = 0
+        var unproven = 0
+        var notFound = 0
+        for fact in facts
+        where !fact.superseded && fact.predicate.hasPrefix("ادعاء") {
+            claims += 1
+            switch fact.verdict {
+            case "وافقت": agreed += 1
+            case "خالفت": disagreed += 1
+            case "لم يثبت": unproven += 1
+            case "لم أجده": notFound += 1
+            default: break
+            }
+        }
+        return "ذاكرة خارجية معزولة: \(claims) ادعاءً محفوظاً "
+            + "بمصدره وتاريخه، قيس إلى قرآنك وكتبك: وافقت "
+            + "\(agreed)، خالفت \(disagreed)، لم يثبت "
+            + "\(unproven)، لم أجده \(notFound). لا تصير "
+            + "عقيدة ولا دليلاً، والحكم من كتبك وحدها."
+    }
+
     func clear() {
         facts = []
         try? FileManager.default.removeItem(at: fileURL)
@@ -1060,3 +1164,288 @@ final class SheikhExternalMemory {
         }
     }
 }
+
+// MARK: - ذاكرة بصرية معزولة تتعلم من مقاطع المستخدم
+//
+// VISUAL-MEMORY-BEGIN
+// تتعلم وسوم المشهد والشكل والصوت من مقاطع يرفعها المستخدم
+// وترافقها عبر المقاطع وتصحيحاته الصريحة، وتحفظ دائماً
+// لتستأنف بعد الإغلاق. لا أشخاص ولا نص ظاهر ولا كلام ولا
+// وجه ولا قالب وجه ولا هوية، ولا تدخل الفهرس الديني ولا
+// أوزان النواة ولا الاقتباسات؛ ألفة إحصائية من مقاطعه وحده،
+// لا فهم بشري ولا ثقة Vision معدّلة خفية.
+
+struct SheikhVisualPattern: Codable {
+    var kind: String
+    var label: String
+    var clips = 0
+    var sightings = 0
+    var confidenceSum = 0.0
+    var confirmed = 0
+    var rejected = 0
+    var associates: [String: Int] = [:]
+    var lastSeen = Date()
+    var averageConfidence: Double? {
+        sightings > 0 && confidenceSum > 0
+            ? confidenceSum / Double(sightings) : nil
+    }
+    var strength: Int { clips + confirmed * 2 - rejected * 2 }
+}
+
+struct SheikhVisualState: Codable {
+    var patterns: [SheikhVisualPattern] = []
+    var seenClips: [String] = []
+}
+
+@MainActor
+final class SheikhVisualMemory {
+    static let shared = SheikhVisualMemory()
+    static let maxPatterns = 300
+    private(set) var state = SheikhVisualState()
+    private let fileURL: URL
+
+    init(fileURL: URL? = nil) {
+        self.fileURL = fileURL ?? FileManager.default.urls(
+            for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("AlBayanExternal", isDirectory: true)
+            .appendingPathComponent("visual-memory.json")
+        if let data = try? Data(contentsOf: self.fileURL),
+           let decoded = try? JSONDecoder().decode(
+            SheikhVisualState.self, from: data) {
+            state = decoded
+        }
+    }
+
+    private static let personLabels: Set<String> = [
+        "شخص", "اشخاص", "أشخاص", "رجل", "امراه", "امرأة",
+        "طفل", "person", "people", "man", "woman", "child"]
+
+    /// وسوم قابلة للتعلم من حدث واحد: مشهد وشكل وصوت فقط،
+    /// بلا أشخاص ولا نص ولا كلام، وبلا ثقة منخفضة تلوّث.
+    static func learnableLabels(
+        of event: SheikhVideoEvent
+    ) -> [(kind: String, label: String)] {
+        if let confidence = event.confidence, confidence < 0.4 {
+            return []
+        }
+        switch event.kind {
+        case "مشهد":
+            return event.text
+                .components(separatedBy: "،")
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter {
+                    !$0.isEmpty && !personLabels.contains(
+                        LibraryStore.normalized($0))
+                }
+                .map { (kind: "مشهد", label: $0) }
+        case "أشكال":
+            return [(kind: "شكل", label: "شكل مستطيل")]
+        case "صوت":
+            let label = event.text.trimmingCharacters(
+                in: .whitespaces)
+            return label.isEmpty ? [] : [(kind: "صوت", label: label)]
+        default:
+            return []
+        }
+    }
+
+    private static func fingerprint(
+        of context: SheikhVideoContext) -> String {
+        let head = context.events.prefix(8).map {
+            "\($0.kind):\($0.text)"
+        }.joined(separator: "|")
+        return LibraryStore.normalized(
+            context.title + "|" + String(context.duration ?? 0)
+            + "|" + String(context.events.count) + "|" + head)
+    }
+
+    /// تعلّم من مقطع واحد: الوسم يُحسب مرة للمقطع مهما تكرر
+    /// إطاره، وترافقه مع وسوم المقطع نفسه يقوى. إعادة تحليل
+    /// المقطع نفسه لا تضخّم العدّ. يعيد عدد الوسوم المتعلمة.
+    @discardableResult
+    func observe(_ context: SheikhVideoContext) -> Int {
+        let print = Self.fingerprint(of: context)
+        guard !state.seenClips.contains(print) else { return 0 }
+        var perLabel: [String: (kind: String, label: String,
+                                 count: Int, confidence: Double)] = [:]
+        for event in context.events {
+            for item in Self.learnableLabels(of: event) {
+                let key = item.kind + "|" + LibraryStore.normalized(item.label)
+                var entry = perLabel[key] ?? (item.kind, item.label, 0, 0)
+                entry.count += 1
+                entry.confidence += event.confidence ?? 0
+                perLabel[key] = entry
+            }
+        }
+        guard !perLabel.isEmpty else { return 0 }
+        let labels = perLabel.values.map { $0.label }
+        for entry in perLabel.values {
+            let index = indexOf(kind: entry.kind, label: entry.label)
+            state.patterns[index].clips += 1
+            state.patterns[index].sightings += entry.count
+            state.patterns[index].confidenceSum += entry.confidence
+            state.patterns[index].lastSeen = Date()
+            for other in labels where other != entry.label {
+                let count = (state.patterns[index]
+                    .associates[other] ?? 0) + 1
+                state.patterns[index].associates[other] = count
+            }
+            // سقف الترافق: أقوى عشرة فقط، فلا تنمو الذاكرة بلا حد.
+            let associates = state.patterns[index].associates
+            if associates.count > 10 {
+                let kept = associates.sorted { $0.value > $1.value }
+                    .prefix(10)
+                state.patterns[index].associates = Dictionary(
+                    uniqueKeysWithValues: kept.map { ($0.key, $0.value) })
+            }
+        }
+        state.seenClips.append(print)
+        state.seenClips = Array(state.seenClips.suffix(50))
+        trim()
+        persist()
+        return perLabel.count
+    }
+
+    private func indexOf(kind: String, label: String) -> Int {
+        let key = LibraryStore.normalized(label)
+        for index in state.patterns.indices
+        where state.patterns[index].kind == kind
+            && LibraryStore.normalized(state.patterns[index].label) == key {
+            return index
+        }
+        state.patterns.append(SheikhVisualPattern(
+            kind: kind, label: label))
+        return state.patterns.count - 1
+    }
+
+    /// تصحيح صريح من المستخدم: «مو مكتبة، هذا مسجد» أو
+    /// «المشهد الصحيح مسجد». يعيد المرفوض والمؤكد إن ثبتا.
+    static func correction(
+        from text: String
+    ) -> (rejected: String?, confirmed: String)? {
+        let clean = text.trimmingCharacters(
+            in: CharacterSet.whitespaces.union(
+                CharacterSet(charactersIn: "«»\"'،.:؛؟?!")))
+        let words = clean.split(separator: " ").map(String.init)
+        guard words.count <= 10 else { return nil }
+        let normalized = LibraryStore.normalized(clean)
+        for marker in ["المشهد الصحيح", "صحح المشهد",
+                       "هذا المشهد هو", "المشهد هذا هو"] {
+            if let range = normalized.range(
+                of: LibraryStore.normalized(marker)) {
+                let rest = String(normalized[range.upperBound...])
+                    .trimmingCharacters(in: .whitespaces)
+                let label = rest.split(separator: " ")
+                    .prefix(2).joined(separator: " ")
+                if !label.isEmpty { return (nil, label) }
+            }
+        }
+        // «مو X هذا Y» و«ليس X بل Y» العراقية والفصيحة.
+        for (negation, pivot) in [("مو", "هذا"), ("مش", "هذا"),
+                                  ("ليس", "بل"), ("مو", "بل")] {
+            let normWords = normalized.split(separator: " ")
+                .map {
+                    String($0).trimmingCharacters(
+                        in: CharacterSet(charactersIn: "،.:؛؟?!«»\"'"))
+                }
+                .filter { !$0.isEmpty }
+            guard let start = normWords.firstIndex(of: negation),
+                  let mid = normWords.firstIndex(of: pivot),
+                  start < mid, mid + 1 < normWords.count
+            else { continue }
+            let rejected = normWords[(start + 1)..<mid]
+                .joined(separator: " ")
+            let confirmed = normWords[(mid + 1)...]
+                .prefix(2).joined(separator: " ")
+            if !rejected.isEmpty, !confirmed.isEmpty,
+               rejected.split(separator: " ").count <= 2 {
+                return (rejected, confirmed)
+            }
+        }
+        return nil
+    }
+
+    func applyCorrection(rejected: String?, confirmed: String) {
+        if let rejected, !rejected.isEmpty {
+            let index = indexOf(kind: "مشهد", label: rejected)
+            state.patterns[index].rejected += 1
+            state.patterns[index].lastSeen = Date()
+        }
+        let index = indexOf(kind: "مشهد", label: confirmed)
+        state.patterns[index].confirmed += 1
+        state.patterns[index].lastSeen = Date()
+        trim()
+        persist()
+    }
+
+    /// ألفة سابقة بوسوم هذا المقطع: شوهدت في مقطعين فأكثر
+    /// أو أكدها المستخدم، مع أقوى مرافق. منفصلة عن ثقة
+    /// Vision ولا تدّعي هوية ولا فهماً بشرياً.
+    func familiarityLine(for context: SheikhVideoContext) -> String? {
+        var seen: Set<String> = []
+        var lines: [String] = []
+        for event in context.events {
+            for item in Self.learnableLabels(of: event) {
+                let key = item.kind + "|" + LibraryStore.normalized(item.label)
+                guard seen.insert(key).inserted else { continue }
+                guard let pattern = state.patterns.first(where: {
+                    $0.kind == item.kind
+                        && LibraryStore.normalized($0.label)
+                            == LibraryStore.normalized(item.label)
+                }), pattern.clips >= 2 || pattern.confirmed > 0
+                else { continue }
+                var line = "«\(pattern.label)» (\(pattern.kind)) "
+                    + "رأيته في \(pattern.clips) من مقاطعك"
+                if pattern.confirmed > 0 {
+                    line += " وأكدته أنت \(pattern.confirmed) مرة"
+                }
+                if pattern.rejected > 0 {
+                    line += " ورفضته \(pattern.rejected) مرة فأحذر منه"
+                }
+                if let best = pattern.associates.max(
+                    by: { $0.value < $1.value }), best.value >= 2 {
+                    line += "، وغالباً يرافقه «\(best.key)»"
+                }
+                lines.append(line)
+                if lines.count >= 4 { break }
+            }
+            if lines.count >= 4 { break }
+        }
+        guard !lines.isEmpty else { return nil }
+        return "ألفة بصرية تعلمتها من مقاطعك وتصحيحاتك وحدها "
+            + "(لا وجه ولا هوية ولا دين): "
+            + lines.joined(separator: "؛ ")
+            + ". صححني بقولك «مو كذا، هذا كذا» أتعلم."
+    }
+
+    var summaryText: String {
+        let confirmed = state.patterns.reduce(0) { $0 + $1.confirmed }
+        let rejected = state.patterns.reduce(0) { $0 + $1.rejected }
+        return "ذاكرة بصرية معزولة: \(state.patterns.count) وسم "
+            + "مشهد وشكل وصوت تعلمتها من \(state.seenClips.count) "
+            + "مقطعاً رفعته، بتصحيحاتك المؤكدة \(confirmed) "
+            + "والمرفوضة \(rejected). لا أشخاص ولا وجه ولا نص "
+            + "ظاهر، ولا تدخل كتبك ولا أوزانك الدينية."
+    }
+
+    private func trim() {
+        guard state.patterns.count > Self.maxPatterns else { return }
+        state.patterns.sort {
+            if $0.strength != $1.strength {
+                return $0.strength > $1.strength
+            }
+            return $0.lastSeen > $1.lastSeen
+        }
+        state.patterns = Array(state.patterns.prefix(Self.maxPatterns))
+    }
+
+    private func persist() {
+        try? FileManager.default.createDirectory(
+            at: fileURL.deletingLastPathComponent(),
+            withIntermediateDirectories: true)
+        if let data = try? JSONEncoder().encode(state) {
+            try? data.write(to: fileURL, options: .atomic)
+        }
+    }
+}
+// VISUAL-MEMORY-END

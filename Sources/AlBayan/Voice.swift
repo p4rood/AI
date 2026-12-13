@@ -387,22 +387,96 @@ enum SheikhPronunciation {
         for (from, to) in symbols {
             text = text.replacingOccurrences(of: from, with: to)
         }
+        // رسم عثماني: علامات وقف وسجدة وألف فوقية ووصل لا يقرأها
+        // الصوت كما ينبغي، تُحوَّل في نسخة النطق وحدها.
+        text = uthmaniForSpeech(text)
         // روابط وعلامات تنسيق لا تُنطق.
         text = replace(text, pattern: #"https?://\S+"#, with: "رابط المصدر")
         text = replace(text, pattern: #"\[([^\]]+)\]\([^)]*\)"#, with: "$1")
         text = replace(text, pattern: #"[#*`_>]"#, with: " ")
+        // مرجع رقمي بين قوسين (سورة:آية) سبقه اسمه وآيته منطوقين،
+        // فلا يُقرأ مرتين؛ المعروض يبقى كما هو.
+        text = replace(text, pattern: #"\(\s*\d+\s*[:：]\s*\d+\s*\)"#, with: " ")
+        // أسماء لاتينية يقولها التطبيق نفسه، بصوت عربي لا تهجئة حروف.
+        let latin: [(String, String)] = [
+            (#"(?i)(?<![A-Za-z])swift\s+playgrounds(?![A-Za-z])"#, "سويفت بلاي غراوندز"),
+            (#"(?i)(?<![A-Za-z])youtube(?![A-Za-z])"#, "يوتيوب"),
+            (#"(?i)(?<![A-Za-z])tavily(?![A-Za-z])"#, "تافيلي"),
+            (#"(?i)(?<![A-Za-z])openiti(?![A-Za-z])"#, "أوبن آي تي آي"),
+            (#"(?i)(?<![A-Za-z])tanzil(?![A-Za-z])"#, "تنزيل"),
+            (#"(?i)(?<![A-Za-z])github(?![A-Za-z])"#, "غيت هب"),
+            (#"(?i)(?<![A-Za-z])ipad(?![A-Za-z])"#, "آيباد"),
+            (#"(?i)(?<![A-Za-z])iphone(?![A-Za-z])"#, "آيفون"),
+            (#"(?i)(?<![A-Za-z])swift(?![A-Za-z])"#, "سويفت"),
+            (#"(?i)(?<![A-Za-z])pdf(?![A-Za-z])"#, "بي دي إف"),
+        ]
+        for (pattern, to) in latin {
+            text = replace(text, pattern: pattern, with: to)
+        }
+        // سور بأسماء حروف قبل اختصار الصفحة: «سورة ص 38» و«[ص: 38]»
+        // آية لا صفحة، ويس/طه تُنطقان ياسين/طاها لا تهجئة حروف.
+        let letterSurahs: [(String, String)] = [
+            ("ص", "صاد"), ("ق", "قاف"), ("يس", "ياسين"), ("طه", "طاها"),
+        ]
+        for (name, spoken) in letterSurahs {
+            text = replace(text,
+                           pattern: "سورة\\s+\(name)(?![\\p{L}])\\s*[:.]?\\s*(\\d)",
+                           with: "سورة \(spoken)، الآية $1")
+            text = replace(text,
+                           pattern: "سورة\\s+\(name)(?![\\p{L}])",
+                           with: "سورة \(spoken)")
+        }
+        text = replace(text, pattern: #"\[\s*ص\s*[:：]\s*(\d)"#,
+                       with: "سورة صاد، الآية $1")
+        text = replace(text, pattern: #"\[\s*ق\s*[:：]\s*(\d)"#,
+                       with: "سورة قاف، الآية $1")
+        // اختصار الحديث «ح 6018» قائماً وحده كما يعرفه فهرس المعرفة.
+        text = replace(text, pattern: #"(?<![\p{L}])ح\s*[:.]?\s*(\d)"#,
+                       with: "حديث رقم $1")
+        // وقت بعد «الساعة» وحده، فلا يُقرأ مرجع آية وقتاً ولا العكس.
+        text = replace(text, pattern: #"الساعة\s+(\d{1,2}):00(?!\d)"#,
+                       with: "الساعة $1 تماماً")
+        text = replace(text, pattern: #"الساعة\s+(\d{1,2}):(\d{2})(?!\d)"#,
+                       with: "الساعة $1 و$2 دقيقة")
+        // مرجع سورة:آية بلا قوسين وآيته فوق 59 فلا يلتبس بوقت:
+        // اسم قبلها يغني عن رقم السورة، وبلا اسم يُقال الرقمان بمعناهما.
+        text = replace(text,
+                       pattern: #"([\p{Arabic}]{3,})\s+\d{1,3}:([6-9]\d|\d{3})(?!\d)"#,
+                       with: "$1، الآية $2")
+        text = replace(text,
+                       pattern: #"(?<![\d:])(\d{1,3}):([6-9]\d|\d{3})(?!\d)"#,
+                       with: "السورة $1، الآية $2")
+        // مدى آيات أو صفحات قصير، لا تاريخ ISO بثلاثة أجزاء ولا سنة.
+        text = replace(text,
+                       pattern: #"(?<![\d-])(\d{1,3})\s*[-–]\s*(\d{1,3})(?!\d)(?!\s*[-–]\s*\d)"#,
+                       with: "$1 إلى $2")
+        // كسر فرائض ونحوه بمقام منطوق مجرور، لا تاريخ بثلاثة أجزاء.
+        let fractionDenominators: [(String, String)] = [
+            ("2|٢", "اثنين"), ("3|٣", "ثلاثة"), ("4|٤", "أربعة"),
+            ("5|٥", "خمسة"), ("6|٦", "ستة"), ("8|٨", "ثمانية"),
+            ("10|١٠", "عشرة"),
+        ]
+        for (denominator, spoken) in fractionDenominators {
+            text = replace(text,
+                           pattern: "(?<![\\d/])(\\d)\\s*/\\s*(?:\(denominator))(?![\\d/])",
+                           with: "$1 على \(spoken)")
+        }
         // اختصارات مواضع الكتب والتواريخ قبل توسيع الأرقام.
+        // التطويل حُذف أعلاه، فالهاء وحدها بعد الرقم هي علامة الهجرية.
         text = replace(text, pattern: #"(?<![\p{L}])ص\s*[:.]?\s*(\d)"#, with: "صفحة $1")
         text = replace(text, pattern: #"(?<![\p{L}])ج\s*[:.]?\s*(\d)"#, with: "جزء $1")
-        text = replace(text, pattern: #"(\d)\s*هـ(?![\p{L}])"#, with: "$1 هجرية")
+        text = replace(text, pattern: #"(\d)\s*ه(?![\p{L}])"#, with: "$1 هجرية")
         text = replace(text, pattern: #"(\d)\s*م(?![\p{L}])"#, with: "$1 ميلادية")
         text = text.replacingOccurrences(of: "%", with: " بالمئة ")
         text = text.replacingOccurrences(of: "٪", with: " بالمئة ")
+        // كسر عشري أو رقم إصدار: فاصلة منطوقة لا نقطة صامتة.
+        text = replace(text, pattern: #"(\d)[.٫](?=\d)"#, with: "$1 فاصلة ")
         // أرقام عربية مشرقية ومغربية إلى كلمات، فلا يقرأها الصوت حرفاً حرفاً.
         text = expandNumbers(text)
-        // عبارات وأسماء مشكولة، الأطول أولاً حتى لا تسبقها أجزاؤها.
+        // عبارات وأسماء مشكولة بحدود كلمة، الأطول أولاً حتى لا
+        // تسبقها أجزاؤها ولا تُشكَّل داخل كلمة أخرى (الشركة ليست الشرك).
         for (from, to) in vocalized.sorted(by: { $0.0.count > $1.0.count }) {
-            text = text.replacingOccurrences(of: from, with: to)
+            text = vocalize(text, from: from, to: to)
         }
         // وقفات: الفاصلة المنقوطة والنقطتان وقفة قصيرة عند الصوت.
         text = text.replacingOccurrences(of: "؛", with: "،")
@@ -413,11 +487,28 @@ enum SheikhPronunciation {
     }
 
     private static let vocalized: [(String, String)] = [
+        ("صلى الله عليه وآله وسلم", "صَلَّى اللهُ عَلَيْهِ وَآلِهِ وَسَلَّمَ"),
         ("صلى الله عليه وسلم", "صَلَّى اللهُ عَلَيْهِ وَسَلَّمَ"),
+        ("عليه الصلاة والسلام", "عَلَيْهِ الصَّلَاةُ وَالسَّلَامُ"),
         ("رضي الله عنهما", "رَضِيَ اللهُ عَنْهُمَا"),
         ("رضي الله عنهم", "رَضِيَ اللهُ عَنْهُمْ"),
+        ("رضي الله عنهن", "رَضِيَ اللهُ عَنْهُنَّ"),
         ("رضي الله عنها", "رَضِيَ اللهُ عَنْهَا"),
         ("رضي الله عنه", "رَضِيَ اللهُ عَنْهُ"),
+        ("عليهما السلام", "عَلَيْهِمَا السَّلَامُ"),
+        ("عليهم السلام", "عَلَيْهِمُ السَّلَامُ"),
+        ("عليها السلام", "عَلَيْهَا السَّلَامُ"),
+        ("عليه السلام", "عَلَيْهِ السَّلَامُ"),
+        ("سبحانه وتعالى", "سُبْحَانَهُ وَتَعَالَى"),
+        ("عز وجل", "عَزَّ وَجَلَّ"),
+        ("إن شاء الله", "إِنْ شَاءَ اللهُ"),
+        ("ما شاء الله", "مَا شَاءَ اللهُ"),
+        ("جزاك الله خيراً", "جَزَاكَ اللهُ خَيْرًا"),
+        ("جزاك الله خيرا", "جَزَاكَ اللهُ خَيْرًا"),
+        ("بارك الله فيك", "بَارَكَ اللهُ فِيكَ"),
+        ("أهل السنة والجماعة", "أَهْلُ السُّنَّةِ وَالْجَمَاعَةِ"),
+        ("أمهات المؤمنين", "أُمَّهَاتُ الْمُؤْمِنِينَ"),
+        ("السلف الصالح", "السَّلَفُ الصَّالِحُ"),
         ("رحمه الله", "رَحِمَهُ اللهُ"),
         ("حفظه الله", "حَفِظَهُ اللهُ"),
         ("السلام عليكم", "السَّلَامُ عَلَيْكُمْ"),
@@ -462,10 +553,194 @@ enum SheikhPronunciation {
         ("الربا", "الرِّبَا"),
         ("الغيبة", "الْغِيبَةُ"),
         ("النميمة", "النَّمِيمَةُ"),
+        ("تفسير الطبري", "تَفْسِيرُ الطَّبَرِيِّ"),
+        ("تفسير ابن كثير", "تَفْسِيرُ ابْنِ كَثِيرٍ"),
+        ("مجموع الفتاوى", "مَجْمُوعُ الْفَتَاوَى"),
+        ("رياض الصالحين", "رِيَاضُ الصَّالِحِينَ"),
+        ("زاد المعاد", "زَادُ الْمَعَادِ"),
+        ("ابن القيم", "ابْنُ الْقَيِّمِ"),
+        ("النووي", "النَّوَوِيُّ"),
+        ("الذهبي", "الذَّهَبِيُّ"),
+        ("السيوطي", "السُّيُوطِيُّ"),
+        ("الشوكاني", "الشَّوْكَانِيُّ"),
+        // ألفاظ مجردة بلا «ال»؛ «سنة» مستثناة لأنها قد تعني العام،
+        // و«كفر» لأنها قد تكون فعلاً ماضياً لا اسماً.
+        ("توحيد", "تَوْحِيدُ"),
+        ("شرك", "شِرْكُ"),
+        ("صلاة", "صَلَاةُ"),
+        ("زكاة", "زَكَاةُ"),
+        ("صوم", "صَوْمُ"),
+        ("حج", "حَجُّ"),
+        ("بدعة", "بِدْعَةُ"),
+        ("حديث", "حَدِيثُ"),
+        ("قرآن", "قُرْآنُ"),
+        ("إيمان", "إِيمَانُ"),
+        ("إسلام", "إِسْلَامُ"),
+        ("نفاق", "نِفَاقُ"),
+        ("ربا", "رِبَا"),
+        ("خمر", "خَمْرُ"),
+        ("زنا", "زِنَا"),
+        ("سرقة", "سَرِقَةُ"),
+        ("لحية", "لِحْيَةُ"),
+        ("حجاب", "حِجَابُ"),
+        ("غيبة", "غِيبَةُ"),
+        ("نميمة", "نَمِيمَةُ"),
+        ("صحابة", "صَحَابَةُ"),
+        ("أنبياء", "أَنْبِيَاءُ"),
+        ("تفسير", "تَفْسِيرُ"),
+        ("فتوى", "فَتْوَى"),
+        ("عقيدة", "عَقِيدَةُ"),
+        ("منهج", "مَنْهَجُ"),
     ]
 
+    /// رسم عثماني إلى رسم يقرأه الصوت: ألف الوصل ألف، والألف
+    /// الفوقية ألف مد (إلا بعد ياء مقصورة فهي زائدة رسماً)، والواو
+    /// المرسومة مكان ألف في الصلوٰة والزكوٰة والحيوٰة والربوٰا
+    /// تُرد ألفاً، والصغيرة واواً/ياءً، وعلامات الوقف والسجدة
+    /// والربع تُحذف. نسخة نطق فقط؛ المعروض حرفي كما هو.
+    private static func uthmaniForSpeech(_ text: String) -> String {
+        let scalars = Array(text.unicodeScalars)
+        var out: [UnicodeScalar] = []
+        out.reserveCapacity(scalars.count)
+        var i = 0
+        while i < scalars.count {
+            let s = scalars[i]
+            switch s.value {
+            case 0x0671: // ٱ ألف وصل
+                out.append("ا")
+            case 0x0670: // ٰ ألف فوقية
+                if let prev = out.last, prev == "ى" || prev == "ا" {
+                    break
+                }
+                // وٰ قبل ة أو ا: الواو رسم للألف لا حرف منطوق
+                // (الصلوٰة، الربوٰا)، فتُستبدل الواو والألف معاً بألف.
+                if let prev = out.last, prev == "و",
+                   i + 1 < scalars.count,
+                   scalars[i + 1] == "ة" || scalars[i + 1] == "ا" {
+                    out[out.count - 1] = "ا"
+                    if scalars[i + 1] == "ا" { i += 1 }
+                } else {
+                    out.append("ا")
+                }
+            case 0x06E5: // ۥ واو صغيرة
+                out.append("و")
+            case 0x06E6: // ۦ ياء صغيرة
+                out.append("ي")
+            case 0x06D6...0x06ED, 0x08E2: // وقف وسجدة وربع ونحوها
+                break
+            default:
+                out.append(s)
+            }
+            i += 1
+        }
+        return String(String.UnicodeScalarView(out))
+    }
+
+    /// تشكيل بحدود كلمة: لا يُشكَّل لفظ داخل كلمة أخرى، ويقبل
+    /// حرف عطف/جر ملتصقاً (والصلاة، بالصلاة، للصلاة) وضميراً
+    /// ملتصقاً (توحيده)، ويجرّ أول اللفظ بعد حرف جر ملتصق أو
+    /// منفصل (في صحيحِ مسلم) بدل رفعه في كل موضع.
+    private static func vocalize(_ text: String, from: String, to: String) -> String {
+        let escaped = NSRegularExpression.escapedPattern(for: from)
+        // لل + لفظ معرف: للصلاة أصلها ل + الصلاة وحُذفت الألف رسماً.
+        let liStem = from.hasPrefix("ال") ? String(from.dropFirst(2)) : nil
+        var alternatives = "(?<prefix>[وفبلك])?\(escaped)"
+        if let liStem {
+            alternatives += "|(?<li>لل)\(NSRegularExpression.escapedPattern(for: liStem))"
+        }
+        let pattern = "(?<![\\p{L}\\p{M}])(?:\(alternatives))"
+            + "(?<suffix>هما|هم|هن|ها|نا|كم|كن|ه|ي|ك)?(?![\\p{L}\\p{M}])"
+        guard let regex = cachedRegex(pattern) else { return text }
+        let ns = text as NSString
+        let matches = regex.matches(in: text, range: NSRange(text.startIndex..., in: text))
+        guard !matches.isEmpty else { return text }
+        let prepositions: Set<String> = [
+            "في", "من", "إلى", "عن", "على", "لدى", "بين", "عند",
+            "قبل", "بعد", "حول", "دون", "غير", "سوى", "لدى",
+        ]
+        var result = ""
+        var lastEnd = 0
+        for match in matches {
+            result += ns.substring(with: NSRange(location: lastEnd,
+                                                 length: match.range.location - lastEnd))
+            func group(_ name: String) -> String {
+                let r = match.range(withName: name)
+                return r.location == NSNotFound ? "" : ns.substring(with: r)
+            }
+            let prefix = group("prefix")
+            let isLi = !group("li").isEmpty
+            let suffix = group("suffix")
+            var body = to
+            var head = ""
+            var genitive = false
+            if isLi {
+                head = "لِ"
+                body = String(to.dropFirst()) // حذف ألف «ال» كما في الرسم
+                genitive = true
+            } else if !prefix.isEmpty {
+                switch prefix {
+                case "و": head = "وَ"
+                case "ف": head = "فَ"
+                case "ب": head = "بِ"; genitive = true
+                case "ل": head = "لِ"; genitive = true
+                case "ك": head = "كَ"; genitive = true
+                default: head = prefix
+                }
+            } else {
+                // حرف جر منفصل قبل اللفظ مباشرة يجرّه.
+                let before = ns.substring(to: match.range.location)
+                let lastWord = before.split(whereSeparator: { $0.isWhitespace })
+                    .last.map(String.init) ?? ""
+                let bare = lastWord.unicodeScalars.filter {
+                    !(0x064B...0x065F).contains($0.value)
+                }
+                if prepositions.contains(String(String.UnicodeScalarView(bare))) {
+                    genitive = true
+                }
+            }
+            if genitive { body = genitiveFirstWord(body) }
+            if !suffix.isEmpty, let last = body.unicodeScalars.last,
+               (0x064B...0x0652).contains(last.value) {
+                // حذف الحركة وحدها لا الحرف معها: dropLast يحذف العنقود كله.
+                body = String(String.UnicodeScalarView(body.unicodeScalars.dropLast()))
+            }
+            result += head + body + suffix
+            lastEnd = match.range.location + match.range.length
+        }
+        result += ns.substring(from: lastEnd)
+        return result
+    }
+
+    /// جرّ أول كلمة من اللفظ المشكول: ضمة آخرها كسرة، و«أبو» تصير
+    /// «أبي». ما آخره فتحة (عائشةَ ممنوعة من الصرف) أو ألف يبقى.
+    private static func genitiveFirstWord(_ body: String) -> String {
+        if body.hasPrefix("أَبُو") {
+            return "أَبِي" + body.dropFirst(3)
+        }
+        let firstEnd = body.firstIndex(of: " ") ?? body.endIndex
+        var first = String(body[..<firstEnd])
+        guard first.unicodeScalars.last?.value == 0x064F else { return body } // ُ
+        first = String(String.UnicodeScalarView(first.unicodeScalars.dropLast()))
+            + "\u{0650}" // ِ
+        return first + body[firstEnd...]
+    }
+
+    /// تعابير مترجمة مرة واحدة: prepare تُستدعى قبل كل نطق، وإعادة
+    /// ترجمة مئة تعبير كل مرة تؤخر بدء الكلام بلا فائدة.
+    private static var regexCache: [String: NSRegularExpression] = [:]
+    private static let regexLock = NSLock()
+
+    private static func cachedRegex(_ pattern: String) -> NSRegularExpression? {
+        regexLock.lock()
+        defer { regexLock.unlock() }
+        if let hit = regexCache[pattern] { return hit }
+        guard let made = try? NSRegularExpression(pattern: pattern) else { return nil }
+        regexCache[pattern] = made
+        return made
+    }
+
     private static func replace(_ text: String, pattern: String, with template: String) -> String {
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return text }
+        guard let regex = cachedRegex(pattern) else { return text }
         return regex.stringByReplacingMatches(
             in: text, range: NSRange(text.startIndex..., in: text), withTemplate: template)
     }

@@ -319,28 +319,83 @@ final class AppModel: ObservableObject {
               !voice.isLiveCall,
               Date().timeIntervalSince(lastInteraction) > 45
         else { return }
+        let defaults = UserDefaults.standard
+        // تناوب: دورة تعلم خارجي معزول ثم دفعة كتب. الادعاء
+        // المحفوظ (جماعة/شبهة/مقطع) يعاد قياسه إلى الكتب
+        // الحالية إن قدم قياسه، بلا ويب جديد يحرق سقف البحث
+        // وبلا أوزان دينية من مادة خارجية؛ الحكم من الكتب.
+        let idleTick = defaults.integer(
+            forKey: "sheikhNeural.idleTick") + 1
+        defaults.set(idleTick, forKey: "sheikhNeural.idleTick")
+        if idleTick % 2 == 0,
+           let pending = SheikhExternalMemory.shared
+               .pendingRemeasure(limit: 1).first {
+            let keywords = SheikhMind.keywords(
+                from: pending.value, limit: 7)
+                .joined(separator: " ")
+            let found = await store.search(
+                keywords.isEmpty ? pending.value : keywords,
+                category: .trusted)
+            let passages = SheikhMind.selfCheck(
+                SheikhMind.rank(found, query: pending.value,
+                                cap: 3).ranked).map { $0.passage }
+            let measure = SheikhDoctrineGuard.measure(
+                claim: pending.value, evidence: passages)
+            SheikhExternalMemory.shared.updateVerdict(
+                id: pending.id,
+                verdict: SheikhDoctrineGuard.verdictClass(
+                    of: measure),
+                evidenceRef: measure)
+            neural.noteExternalLearning(
+                "تعلّم خارجي معزول: أعدت قياس ادعاء عن "
+                + "«\(pending.subject)» إلى قرآنك وكتبك، "
+                + "فكان \(SheikhDoctrineGuard.verdictClass(of: measure))، "
+                + "وحفظته بمصدره ودليله في الذاكرة المعزولة؛ "
+                + "لا يصير عقيدة ولا دليلاً.")
+            return
+        }
+        var epoch = defaults.integer(forKey: "sheikhNeural.bookEpoch")
+        var sawInstalledBook = false
+        var allBooksDone = true
         for book in Catalog.books
         where book.id != "quran-tanzil"
             && store.installed[book.id] != nil {
+            sawInstalledBook = true
             let nodes = await store.knowledgeNodes(bookID: book.id)
             guard !nodes.isEmpty else { continue }
-            var cursor = bookLearnCursors[book.id] ?? 0
+            let cursor = bookLearnCursors[book.id] ?? 0
             if cursor >= nodes.count { continue }
-            let batch = Array(nodes[cursor..<min(cursor + 12, nodes.count)])
-            cursor += batch.count
-            bookLearnCursors[book.id] = cursor
-            UserDefaults.standard.set(
-                bookLearnCursors, forKey: "sheikhNeural.bookCursors")
+            allBooksDone = false
+            let batch = Array(
+                nodes[cursor..<min(cursor + 12, nodes.count)])
             let examples = batch.map { node in
                 (text: node.chapter + " "
                      + node.fingerprint.joined(separator: " "),
                  topic: NeuralTopic.fromKnowledgeTopic(
                      node.topics.first ?? ""))
             }
+            // معدل تعلم متناقص مع الدورات: دورة جديدة بعد إتمام
+            // الكتب كلها، بلا نهاية ما دام مفتوحاً وخاملاً.
+            let rate = max(0.001, 0.005 / Float(epoch + 1))
             neural.learnBookBatch(
                 bookTitle: book.title, examples: examples,
-                progress: "تقدم \(cursor) من \(nodes.count) عقدة")
+                progress: "دورة \(epoch + 1)، تقدم "
+                    + "\(cursor + batch.count) من \(nodes.count) عقدة",
+                learningRate: rate)
+            // المؤشر يتقدم بعد محاولة الدفعة وحفظها أو رفضها
+            // بالبوابة، لا قبلها، فلا تضيع دفعة عند إغلاق مفاجئ
+            // ولا تعلق الدورة على دفعة مرفوضة تعاد أبداً.
+            bookLearnCursors[book.id] = cursor + batch.count
+            defaults.set(bookLearnCursors,
+                         forKey: "sheikhNeural.bookCursors")
             return
+        }
+        if sawInstalledBook, allBooksDone {
+            epoch += 1
+            defaults.set(epoch, forKey: "sheikhNeural.bookEpoch")
+            bookLearnCursors = [:]
+            defaults.set(bookLearnCursors,
+                         forKey: "sheikhNeural.bookCursors")
         }
     }
 
@@ -558,6 +613,15 @@ final class AppModel: ObservableObject {
             await replyDialogue(recall, speakAnswer: speakAnswer)
             return
         }
+        // منهج ومراجعة: من سجل تقدمه على الجهاز وحده.
+        if SheikhCurriculum.reviewIntent(normalized: value) {
+            await replyDialogue(
+                SheikhCurriculum.reviewReply(
+                    memory.curriculum ?? [],
+                    now: Date().timeIntervalSince1970),
+                speakAnswer: speakAnswer)
+            return
+        }
 
         // نص آية مباشرة: من Tanzil العثماني 1.1 المحفوظ حرفياً،
         // بسورة ورقم، لا آية مخترعة ولا من الويب.
@@ -676,13 +740,22 @@ final class AppModel: ObservableObject {
             let result = SheikhMind.evaluateQuiz(
                 answer: text, keywords: quiz.keywords)
             memory.quizAsked += 1
-            if result.ratio >= 0.4 {
+            let passed = result.ratio >= 0.4 && result.negated.isEmpty
+            memory.curriculum = SheikhCurriculum.recordQuiz(
+                memory.curriculum ?? [], topic: quiz.topic,
+                correct: passed, now: Date().timeIntervalSince1970)
+            let progress = SheikhCurriculum.progressLine(
+                memory.curriculum ?? [], topic: quiz.topic) ?? ""
+            if passed {
                 memory.quizScore += 1
                 memory.quizLevel = min(5, memory.quizLevel + 1)
-                note("أحسنت يا شيخ. جوابك طابق كلمات النص: \(result.matched.joined(separator: "، ")). رفعت مستواك إلى \(memory.quizLevel). قل «اختبرني في \(quiz.topic)» لسؤال أصعب من كتبك، أو «درس» لدرس جديد.")
+                note("أحسنت يا شيخ. جوابك طابق كلمات النص: \(result.matched.joined(separator: "، ")). رفعت مستواك إلى \(memory.quizLevel) وجدولت مراجعة الموضوع بفاصل أوسع. قل «اختبرني في \(quiz.topic)» لسؤال أصعب من كتبك، أو «درس» لدرس جديد. \(progress)")
+            } else if !result.negated.isEmpty {
+                memory.quizLevel = max(1, memory.quizLevel - 1)
+                note("جوابك ذكر كلمات النص لكنه نفاها يا شيخ: \(result.negated.joined(separator: "، "))، فلا أحسبه صواباً ولا أجاملك. اقرأ المقطع مرة ثانية وقل «اختبرني في \(quiz.topic)» فأعيد بمستوى أيسر، ومراجعة الموضوع صارت قريبة. \(progress)")
             } else {
                 memory.quizLevel = max(1, memory.quizLevel - 1)
-                note("جوابك ما طابق النص كفاية يا شيخ، وما أجاملك. الكلمات المفتاحية من النص نفسه: \(quiz.keywords.prefix(6).joined(separator: "، ")). نزلت مستواك إلى \(memory.quizLevel). اقرأ المقطع مرة ثانية وقل «اختبرني في \(quiz.topic)» فأعيد بمستوى أيسر.")
+                note("جوابك ما طابق النص كفاية يا شيخ، وما أجاملك. الكلمات المفتاحية من النص نفسه: \(quiz.keywords.prefix(6).joined(separator: "، ")). نزلت مستواك إلى \(memory.quizLevel). اقرأ المقطع مرة ثانية وقل «اختبرني في \(quiz.topic)» فأعيد بمستوى أيسر، ومراجعة الموضوع صارت قريبة. \(progress)")
             }
             saveMemory()
             if speakAnswer {
@@ -1583,6 +1656,9 @@ final class AppModel: ObservableObject {
                     self?.activity = .executing(label)
                 }
                 var context = analysis.context
+                // تعلّم بصري معزول من وسوم المقطع وحدها،
+                // بلا أشخاص ولا وجه ولا نص ولا دين.
+                SheikhVisualMemory.shared.observe(context)
                 self.saveVideoContext(context)
                 let opinion = await self.videoOpinion(
                     context: &context,
@@ -1651,6 +1727,10 @@ final class AppModel: ObservableObject {
                 lines.append("• \(event.stamp) \(event.kind): \(String(event.text.prefix(220)))\(confidence)")
             }
         }
+        if let familiarity = SheikhVisualMemory.shared
+            .familiarityLine(for: context) {
+            lines.append(familiarity)
+        }
         lines.append("منهج المتكلم: \(context.method)")
         if context.claims.isEmpty {
             lines.append("ادعاءاته: لم أستخرج ادعاءً واضحاً من كلامه المفرغ أو نصه، فلن أنسب إليه قولاً لم يثبت عندي.")
@@ -1681,6 +1761,18 @@ final class AppModel: ObservableObject {
                     }
                     let measure = SheikhDoctrineGuard.measure(
                         claim: claim.text, evidence: passages)
+                    // الادعاء يتعلم في ذاكرة خارجية معزولة
+                    // بحكمه ودليله، لا عقيدة ولا أوزان دينية.
+                    SheikhExternalMemory.shared.rememberClaim(
+                        subject: context.speaker ?? context.title,
+                        predicate: "ادعاء مقطع",
+                        value: claim.text,
+                        sourceTitle: context.title,
+                        sourceURL: "",
+                        publishedDate: nil,
+                        verdict: SheikhDoctrineGuard.verdictClass(
+                            of: measure),
+                        evidenceRef: measure)
                     if measure.hasPrefix("خالفت") {
                         opinion.contradiction = true
                         lines.append("رأيي بالدليل: أنتقد هذا القول لأنه \(measure) النص المرفق حرفي بمرجعه، بلا سب ولا تشهير بصاحبه.")
@@ -1902,6 +1994,41 @@ final class AppModel: ObservableObject {
         speakAnswer: Bool
     ) async -> Bool {
         guard var context = lastVideo else { return false }
+        // تصحيح مشهد صريح يتعلمه بصرياً، قبل سؤال المتكلم.
+        // «مو X هذا Y» لا تُقبل تصحيحاً بصرياً إلا إن طابق
+        // أحد طرفيها وسماً في المقطع أو الذاكرة، حتى لا
+        // تبتلع كلاماً دينياً مثل «مو حرام هذا حلال».
+        let visualFix: (rejected: String?, confirmed: String)? = {
+            guard let fix = SheikhVisualMemory.correction(
+                from: text) else { return nil }
+            if fix.rejected == nil { return fix }
+            var known: [String] = []
+            for event in context.events {
+                for item in SheikhVisualMemory.learnableLabels(
+                    of: event) {
+                    known.append(LibraryStore.normalized(item.label))
+                }
+            }
+            for pattern in SheikhVisualMemory.shared.state.patterns {
+                known.append(LibraryStore.normalized(pattern.label))
+            }
+            let confirmed = LibraryStore.normalized(fix.confirmed)
+            let rejected = LibraryStore.normalized(fix.rejected ?? "")
+            return known.contains(confirmed)
+                || known.contains(rejected) ? fix : nil
+        }()
+        if let fix = visualFix {
+            SheikhVisualMemory.shared.applyCorrection(
+                rejected: fix.rejected, confirmed: fix.confirmed)
+            memory.corrections.append(
+                "مشهد المقطع: \(fix.confirmed)")
+            saveMemory()
+            let rejectedText = fix.rejected.map {
+                "وليس «\($0)»؛ سجلت رفضه فأحذر منه بعد اليوم. "
+            } ?? ""
+            note("تمام يا شيخ، تعلمت تصحيحك: المشهد «\(fix.confirmed)» \(rejectedText)ذاكرة بصرية معزولة من مقاطعك وتصحيحاتك، لا وجه ولا هوية ولا دين.")
+            return true
+        }
         // تصحيح اسم المتكلم من المستخدم نفسه.
         let nameMarkers = ["المتكلم اسمه", "المتحدث اسمه", "اسمه هو",
                            "هذا الشيخ", "هذا هو الشيخ", "هو الشيخ"]
@@ -2164,12 +2291,31 @@ final class AppModel: ObservableObject {
         if !outcome.failures.isEmpty {
             lines.append("تعذّر في البحث: \(outcome.failures.joined(separator: "؛ ")).")
         }
+        // كل نقطة موثقة تتعلم في الذاكرة الخارجية المعزولة
+        // بمصدرها وتصنيفها وحكم قياسها ودليله، وإن غاب
+        // الدليل حفظت «لم أجده»؛ لا عقيدة ولا أوزان منها.
+        let measures: [String] = claims.map { claim in
+            SheikhDoctrineGuard.measure(
+                claim: claim.claim, evidence: passages)
+        }
+        for (claim, measure) in zip(claims, measures) {
+            SheikhExternalMemory.shared.rememberClaim(
+                subject: topic,
+                predicate: "ادعاء جماعة — \(claim.sourceClass)",
+                value: claim.claim,
+                sourceTitle: claim.record.title,
+                sourceURL: claim.record.urlString,
+                publishedDate: claim.record.publishedDate,
+                verdict: SheikhDoctrineGuard.verdictClass(
+                    of: measure),
+                evidenceRef: measure)
+        }
         if claims.isEmpty || passages.isEmpty {
             lines.append("ثانياً — القياس إلى القرآن وكتبك: \(passages.isEmpty ? "لم أجده في مكتبتك لهذا الموضوع" : "لا نقطة موثقة أقيسها")، فلن أخترع حكماً من الويب ولا من عندي. جرّب تحديد الكيان والبلد والفصيل أو كلمات أقرب للفظ النصوص.")
         } else {
             lines.append("ثانياً — قياس كل نقطة موثقة إلى القرآن والسنة في كتبك المحملة وحدها، والنصوص المرفقة حرفية بمراجعها وهي الحكم لا كلامي ولا كلام الويب:")
-            for (index, claim) in claims.enumerated() {
-                lines.append("\(index + 1). \(SheikhDoctrineGuard.measure(claim: claim.claim, evidence: passages))")
+            for (index, measure) in measures.enumerated() {
+                lines.append("\(index + 1). \(measure)")
             }
         }
         lines.append("ثالثاً — الحكم على المعتقد والفعل الموثق أعلاه وحده؛ لا تعميم على كل فرد، وتطبيقه على شخص بعينه بقيوده وشروطه في كتبك، ولا تهديد ولا سب. ما لم تثبته المصادر أو لم تمسّه نصوص كتبك أقول فيه لم يثبت أو لم أجده، بلا تدليس.")
@@ -2399,29 +2545,65 @@ final class AppModel: ObservableObject {
         // والنتائج من السجلات وحدها بمعرفاتها.
         let plan = SheikhThinker.plan(
             text: query, memory: memory, lastTopicReligious: true)
-        var allQueries = SheikhDirectAnswer.searchQueries(query)
-        for extra in plan.queries where !allQueries.contains(extra) {
-            allQueries.append(extra)
-        }
-        for searchQuery in Array(allQueries.prefix(8)) {
-            let found = await store.search(
-                searchQuery, category: .trusted,
-                onBook: { [weak self] title in
-                    self?.activity = .searchingBook(title)
-                })
-            for passage in found where !seenIDs.contains(passage.id) {
-                seenIDs.insert(passage.id)
-                trusted.append(passage)
+        // ترتيب تناوبي بلا احتكار مصدر، والباقي لمراجعة ثانية
+        // إن ضعف الدليل؛ لا قصّ صامت لاستعلامات الخطة.
+        let ordered = SheikhThinker.orderedQueries(
+            direct: SheikhDirectAnswer.searchQueries(query),
+            planned: plan.queries)
+        func collect(_ queries: [String]) async {
+            for searchQuery in queries {
+                let found = await store.search(
+                    searchQuery, category: .trusted,
+                    onBook: { [weak self] title in
+                        self?.activity = .searchingBook(title)
+                    })
+                for passage in found
+                where !seenIDs.contains(passage.id) {
+                    seenIDs.insert(passage.id)
+                    trusted.append(passage)
+                }
             }
+        }
+        await collect(ordered.first)
+        activity = .verifying
+        // ترتيب أدلة وإزالة تكرار وفحص ذاتي للمعرفات والعزل قبل
+        // أي عرض؛ المعروض دليل أو دليلان والباقي مطوي.
+        var ranked = SheikhMind.selfCheck(
+            SheikhMind.rank(trusted, query: query, cap: 8).ranked)
+        // مراجعة المدبر لجوابه قبل عرضه: إن فرغ الدليل، أو
+        // غاب لفظ الحسم عن سؤال حكم، أعيد البحث ببقية
+        // الاستعلامات (حتى أربعة) وقُبلت النتيجة فقط بتحسّن
+        // مثبت، وإلا بقي الترتيب الأول كما هو.
+        let intentEarly = PrivateBrain.intent(
+            LibraryStore.normalized(query))
+        let hadVerdict = SheikhDirectAnswer.hasVerdict(
+            query: query, ranked: ranked)
+        let weak = ranked.isEmpty
+            || (intentEarly == .question && !hadVerdict)
+        if weak, !ordered.rest.isEmpty {
+            activity = .executing(
+                "أراجع الدليل وأعيد البحث بصيغ أخرى…")
+            let trustedBefore = trusted
+            let seenBefore = seenIDs
+            await collect(Array(ordered.rest.prefix(4)))
+            let retryRanked = SheikhMind.selfCheck(
+                SheikhMind.rank(trusted, query: query, cap: 8).ranked)
+            let nowVerdict = SheikhDirectAnswer.hasVerdict(
+                query: query, ranked: retryRanked)
+            if SheikhThinker.acceptRetry(
+                wasEmpty: ranked.isEmpty, hadVerdict: hadVerdict,
+                nowEmpty: retryRanked.isEmpty,
+                nowVerdict: nowVerdict) {
+                ranked = retryRanked
+            } else {
+                trusted = trustedBefore
+                seenIDs = seenBefore
+            }
+            activity = .verifying
         }
         activity = .executing("أفحص خانة الكتب المعادية للتحذير…")
         let hostile = await store.search(query, category: .hostile)
         activity = .verifying
-        // ترتيب أدلة وإزالة تكرار وفحص ذاتي للمعرفات والعزل قبل
-        // أي عرض؛ المعروض دليل أو دليلان والباقي مطوي.
-        let rankedResult = SheikhMind.rank(trusted, query: query,
-                                           cap: 8)
-        let ranked = SheikhMind.selfCheck(rankedResult.ranked)
         let passages = ranked.map { $0.passage }
         lastResults = passages
         memory.remember(topic: query,
@@ -2440,11 +2622,21 @@ final class AppModel: ObservableObject {
         }
         let intent = PrivateBrain.intent(LibraryStore.normalized(query))
         if intent != .question, let first = passages.first {
-            let text = intent == .lesson
+            if intent == .lesson {
+                memory.curriculum = SheikhCurriculum.recordLesson(
+                    memory.curriculum ?? [], topic: query,
+                    now: Date().timeIntervalSince1970)
+            }
+            var text = intent == .lesson
                 ? SheikhMind.adaptiveLesson(topic: query, passage: first,
                                             level: memory.quizLevel)
                 : SheikhMind.adaptiveQuiz(topic: query, passage: first,
                                           level: memory.quizLevel)
+            if intent == .lesson,
+               let progress = SheikhCurriculum.progressLine(
+                   memory.curriculum ?? [], topic: query) {
+                text += "\n" + progress
+            }
             if intent == .quiz {
                 pendingQuiz = (topic: query, passageID: first.id,
                                keywords: SheikhMind.keywords(from: first.text),
@@ -2470,7 +2662,7 @@ final class AppModel: ObservableObject {
         let text = direct.headline + "\n" + direct.explanation
         // روابط ذاكرة العلم خلف «المزيد من الأدلة»: تفسير
         // الآية وشرح الحديث بسببهما وثقتهما، لا في وجه الجواب.
-        activity = .executing("أربط الآية بتفسيرها والحديث بشرحه…")
+        activity = .executing("أربط الدليل بتفسيره وشرحه وما يستشهد به…")
         let related = await store.relatedEvidence(for: direct.primary)
             .filter { candidate in
                 !direct.primary.contains(where: { $0.id == candidate.id })

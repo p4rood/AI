@@ -800,6 +800,15 @@ enum SheikhDoctrineGuard {
         return claims
     }
 
+    /// صنف الحكم المختصر من نص القياس، لحفظه في الذاكرة
+    /// الخارجية المعزولة وإحصائه بلا إعادة تفسير.
+    static func verdictClass(of measure: String) -> String {
+        if measure.hasPrefix("وافقت") { return "وافقت" }
+        if measure.hasPrefix("خالفت") { return "خالفت" }
+        if measure.hasPrefix("لم أجده") { return "لم أجده" }
+        return "لم يثبت"
+    }
+
     /// قياس نقطة موثقة واحدة إلى سجلات الكتب: وافقت أو خالفت
     /// أو لم يثبت القياس أو لم أجده؛ بلا تدليس ولا تعميم.
     static func measure(claim: String,

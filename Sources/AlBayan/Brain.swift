@@ -181,8 +181,29 @@ enum PrivateBrain {
     static func queryGroups(_ tokens: [String]) -> [[String]] {
         tokens.map { token in
             let plain = dialectLetters(token)
-            var forms: Set<String> = [token, plain, stem(token), stem(plain)]
-            for key in [token, plain, stem(token), stem(plain)] {
+            // صيغة نزع «ال» قبل الجذع: «السرقة» ← «سرقه» مفتاح
+            // المرادفات، ولو جذعنا أولاً لصارت «سرق» وضاع
+            // مفتاحها فلا تصل إلى «سارق» في الآية أبداً.
+            func articleStripped(_ word: String) -> String {
+                // بقية حرفين تكفي («الحج» ← «حج»، «الدم» ← «دم»،
+                // «الجن» ← «جن») وإلا لم يصل السؤال إلى «حجه/دمه»
+                // أبداً؛ والمطابقة المرساة تحمي الصيغة القصيرة من
+                // الوقوع داخل كلمة أخرى. «الله/اللهم/الآن» مستثناة
+                // حتى لا تصير «له/ان» صيغة بحث.
+                guard !["الله", "اللهم", "الان"].contains(word)
+                else { return word }
+                for prefix in ["وال", "بال", "كال", "فال", "لل", "ال"]
+                where word.hasPrefix(prefix)
+                    && word.count > prefix.count + 1 {
+                    return String(word.dropFirst(prefix.count))
+                }
+                return word
+            }
+            let bases = [token, plain, articleStripped(token),
+                         articleStripped(plain)]
+            var forms: Set<String> = Set(bases)
+            for base in bases { forms.insert(stem(base)) }
+            for key in Array(forms) {
                 if let mapped = dialect[key] { forms.formUnion(mapped) }
                 if let fixed = SheikhMind.typoFixes[key] {
                     forms.insert(fixed)
@@ -192,7 +213,64 @@ enum PrivateBrain {
             where forms.contains(key) || values.contains(where: { forms.contains($0) }) {
                 forms.insert(key); forms.formUnion(values)
             }
-            return Array(forms.filter { $0.count > 1 })
+            // كتابة المستخدم بلا مقعد همزة («المومنون/رويا/جايز/
+            // عايشه») لا تطابق نص الكتب والقرآن («المؤمنون/رؤيا/
+            // جائز/عائشة»)، والعكس في طبعات بلا همزة. التوسيع في
+            // صيغ الاستعلام وحدها: لا يمس التطبيع العام (أنماط
+            // القصد مكتوبة بمقاعدها) ولا الفهرس المخزّن ولا النص
+            // المعروض. بديل مقعد واحد في كل مرة لأسس الكلمة فقط
+            // («مومنون» ← «مؤمنون» لا «مؤمنؤن») حتى لا تتضخم
+            // الصيغ على بحث الفهرس، وتجريد المقعد لكل صيغة.
+            func seatless(_ word: String) -> String {
+                word.replacingOccurrences(of: "ؤ", with: "و")
+                    .replacingOccurrences(of: "ئ", with: "ي")
+            }
+            // أرقام مشرقية وفارسية وحروف لوحة فارسية إلى صيغة
+            // الكتب والفهرس: «٦٠١٨» ← «6018»، «کتاب» ← «كتاب».
+            func bookScript(_ word: String) -> String {
+                var value = ""
+                for scalar in word.unicodeScalars {
+                    switch scalar.value {
+                    case 0x0660...0x0669:
+                        value += String(scalar.value - 0x0660)
+                    case 0x06F0...0x06F9:
+                        value += String(scalar.value - 0x06F0)
+                    case 0x06CC: value += "ي"
+                    case 0x06A9: value += "ك"
+                    default: value.unicodeScalars.append(scalar)
+                    }
+                }
+                return value
+            }
+            var expanded = forms
+            for form in forms {
+                expanded.insert(seatless(form))
+                expanded.insert(bookScript(form))
+                expanded.insert(seatless(bookScript(form)))
+            }
+            for base in bases + bases.map({ stem($0) }) {
+                let script = bookScript(base)
+                for candidate in [base, script] {
+                    let characters = Array(candidate)
+                    for index in characters.indices {
+                        // و/ي إلى مقعدها، والمقعد إلى المقعد الآخر
+                        // («مسئول» في سؤال و«مسؤول» في النص).
+                        let swapped: Character?
+                        switch characters[index] {
+                        case "و": swapped = "ؤ"
+                        case "ي": swapped = "ئ"
+                        case "ؤ": swapped = "ئ"
+                        case "ئ": swapped = "ؤ"
+                        default: swapped = nil
+                        }
+                        guard let swapped else { continue }
+                        var variant = characters
+                        variant[index] = swapped
+                        expanded.insert(String(variant))
+                    }
+                }
+            }
+            return Array(expanded.filter { $0.count > 1 })
         }
     }
 
@@ -206,6 +284,89 @@ enum PrivateBrain {
             range = found.upperBound..<haystack.endIndex
         }
         return count
+    }
+
+    /// مطابقة صيغة داخل كلمة واحدة من الفهرس أو النص. الصيغة
+    /// الطويلة (4+) تبقى جزئية لتصل إلى مشتقاتها كما كانت.
+    /// القصيرة (2-3: ربا/عين/جن/بر/دم/حج/حد/زنا) كانت تطابق
+    /// داخل كلمات لا علاقة لها (قربان/تعيين/جناح/خبر/قدم/حجر/
+    /// خزنا) فتمر مقاطع غلط بشرط المجموعات؛ فتُرسى: سوابق
+    /// لاصقة معلنة ثم الصيغة ثم لاحقة ضمير/جمع معلنة فقط.
+    /// بلا أداة تعريف إن بقي جذر قصير، وإلا الصيغة كما هي.
+    static func shortRoot(_ form: String) -> String {
+        for prefix in ["وال", "بال", "كال", "فال", "لل", "ال"]
+        where form.hasPrefix(prefix) {
+            let rest = String(form.dropFirst(prefix.count))
+            if (2...3).contains(rest.count) { return rest }
+            break
+        }
+        return form
+    }
+
+    static func wordMatches(_ word: String, form: String) -> Bool {
+        // «الحج/الربا/العلم» صيغ قصيرة بأداة تعريف: تُرسى
+        // ببقيتها وإلا طابقت «الحجر/قربان» جزئياً.
+        let root = shortRoot(form)
+        guard root.count <= 3 else { return word.contains(form) }
+        // «وحدة/موحدة» ليست واو عطف + «حد» وإن اشتبه الرسم.
+        if root == "حد", word.hasSuffix("وحده") { return false }
+        let suffixes: Set<String> = [
+            "ه", "ها", "هم", "هن", "هما", "ي", "نا", "ك", "كم",
+            "كن", "كما", "ون", "ين", "ان", "ات", "ت", "تي",
+            "تم", "تن", "وا", "ن", "اء", "ا",
+        ]
+        func anchored(_ candidate: String) -> Bool {
+            if candidate == root { return true }
+            guard candidate.hasPrefix(root) else { return false }
+            return suffixes.contains(
+                String(candidate.dropFirst(root.count)))
+        }
+        // سوابق لاصقة وفعل مضارع (ي/ت) حتى طبقتين: «سيقتل»
+        // و«والقتل» يصلان «قتل»، و«تعيين/خبر/قربان» لا تصل
+        // «عين/بر/ربا» لأن أولها ليس سابقة معلنة أو بقيتها
+        // لا ترسى.
+        var variants: Set<String> = [word]
+        var frontier = [word]
+        for _ in 0..<2 {
+            var next: [String] = []
+            for candidate in frontier {
+                for prefix in ["وال", "بال", "كال", "فال", "لل", "ال"]
+                where candidate.hasPrefix(prefix)
+                    && candidate.count > prefix.count + 1 {
+                    next.append(String(
+                        candidate.dropFirst(prefix.count)))
+                }
+                if candidate.count > root.count,
+                   let first = candidate.first,
+                   "وبلفكسيت".contains(first) {
+                    next.append(String(candidate.dropFirst()))
+                }
+            }
+            frontier = next.filter { variants.insert($0).inserted }
+            if frontier.isEmpty { break }
+        }
+        return variants.contains(where: anchored)
+    }
+
+    /// مطابقة صيغة في نص كامل: الطويلة جزئية كما كانت،
+    /// والقصيرة على كلمات النص المفصولة سلفاً بالمطابقة المرساة.
+    static func formMatches(_ form: String, in haystack: String,
+                            words: [String]) -> Bool {
+        guard shortRoot(form).count <= 3
+        else { return haystack.contains(form) }
+        return words.contains { wordMatches($0, form: form) }
+    }
+
+    /// كلمات نص مطبّع للمطابقة المرساة، تُبنى مرة لكل مقطع
+    /// عند وجود صيغة قصيرة فقط حتى لا تزيد كلفة المسح.
+    static func haystackWords(_ haystack: String,
+                              groups: [[String]]) -> [String] {
+        guard groups.contains(where: { group in
+            group.contains { shortRoot($0).count <= 3 }
+        }) else { return [] }
+        return haystack.components(
+            separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }
     }
 
     /// قالب درس استخراجي صارم: النص من الكتاب، والأسئلة من القالب.
@@ -278,15 +439,21 @@ enum SheikhDialogue {
 
         // متابعات السياق أولاً: قصيرة وتعتمد على آخر موضوع.
         if short, has(["هات الدليل", "وين الدليل", "اعطني الدليل", "جيب الدليل",
+                       "جيبلي الدليل", "دليلك شنو",
                        "من وين جبت", "مصدرك"]) || value == "الدليل" {
             return Result(kind: .followUpEvidence)
         }
         if short, has(["شنو قصدك", "ماذا تقصد", "يعني شنو", "ما فهمت",
-                       "مفهمت", "اشرح قصدك", "وضح قصدك"]) {
+                       "مفهمت", "اشرح قصدك", "وضح قصدك", "شنو تقصد",
+                       "شلون يعني", "يعني شلون", "وضحلي"]) {
             return Result(kind: .followUpMeaning)
         }
         if short, has(["اشرح اكثر", "زدني", "تفصيل اكثر", "وضح اكثر",
-                       "كمل كلامك"]) || value == "كمل" || value == "واصل" {
+                       "كمل كلامك"]) || value == "كمل" || value == "واصل"
+            // «وبعدين» وحدها متابعة، لكن «وبعدين شنو حكم الربا»
+            // سؤال جديد: مطابقة تامة حتى لا تبتلع حكماً.
+            || ["وبعدين", "اي وبعدين", "زين وبعدين", "ثم شنو",
+                "شنو بعدين", "وبعد"].contains(value) {
             return Result(kind: .followUpMore)
         }
         if short, ["ليش", "لماذا", "ليش هيك", "ليش هيج", "شنو السبب",
@@ -419,6 +586,139 @@ enum SheikhDialogue {
 // لا شرح ديني من خارج نصوص الكتب. فهمه الحر أضيق من نموذج
 // لغوي بصراحة، لكنه لا يرمي مقطعاً عشوائياً على كل كلام.
 
+/// تقدم موضوع واحد في منهج «شيخ»: دروس واختبارات وسلسلة
+/// صواب وفاصل مراجعة متباعدة. أرقام حقيقية من أفعال المستخدم
+/// وحده، تُحفظ على جهازه، ولا تولّد حكماً ولا نصاً دينياً.
+struct SheikhTopicProgress: Codable {
+    var topic: String
+    var lessons = 0
+    var quizzes = 0
+    var correct = 0
+    var streak = 0
+    var intervalDays = 0.0
+    var lastAt = 0.0
+    var dueAt = 0.0
+}
+
+/// منهج درساً درساً: موضوع لكل درس/اختبار، ومراجعة تستحق
+/// بفاصل يتسع مع الصواب المتتابع (يوم، 3، 7، 14، 30) ويعود
+/// قريباً عند الخطأ، فلا يضيع ما تعلمه ولا يُراجع ما أتقنه
+/// كل يوم. منطق نقي قابل للاختبار بلا واجهة ولا شبكة.
+enum SheikhCurriculum {
+    static let cap = 60
+    static let intervals: [Double] = [1, 3, 7, 14, 30]
+
+    /// مفتاح الموضوع: تجريد ألفاظ الطلب حتى يجتمع «درس
+    /// التوحيد» و«اختبرني في التوحيد» في سجل واحد.
+    static func key(_ topic: String) -> String {
+        let triggers: Set<String> = ["درس", "اختبرني", "اختبار",
+            "علمني", "امتحني", "في", "عن", "باب", "يا", "شيخ",
+            "اريد", "أريد", "كمل", "اكمل", "التالي"]
+        let words = SheikhDialogue.words(LibraryStore.normalized(topic))
+            .filter { !triggers.contains($0) }
+        let joined = words.joined(separator: " ")
+        return joined.isEmpty
+            ? LibraryStore.normalized(topic) : joined
+    }
+
+    private static func upsert(_ list: [SheikhTopicProgress],
+                               topic: String, now: Double,
+                               _ change: (inout SheikhTopicProgress) -> Void)
+        -> [SheikhTopicProgress] {
+        var list = list
+        let key = key(topic)
+        if let index = list.firstIndex(where: { $0.topic == key }) {
+            change(&list[index])
+            list[index].lastAt = now
+        } else {
+            var fresh = SheikhTopicProgress(topic: key, lastAt: now,
+                                            dueAt: now)
+            change(&fresh)
+            list.append(fresh)
+        }
+        if list.count > cap {
+            list.sort { $0.lastAt > $1.lastAt }
+            list = Array(list.prefix(cap))
+        }
+        return list
+    }
+
+    static func recordLesson(_ list: [SheikhTopicProgress],
+                             topic: String, now: Double)
+        -> [SheikhTopicProgress] {
+        upsert(list, topic: topic, now: now) { progress in
+            progress.lessons += 1
+            // درس جديد يستحق اختباراً قريباً إن لم يكن مجدولاً.
+            if progress.quizzes == 0 { progress.dueAt = now }
+        }
+    }
+
+    static func recordQuiz(_ list: [SheikhTopicProgress],
+                           topic: String, correct: Bool, now: Double)
+        -> [SheikhTopicProgress] {
+        upsert(list, topic: topic, now: now) { progress in
+            progress.quizzes += 1
+            if correct {
+                progress.correct += 1
+                progress.streak += 1
+                let step = min(progress.streak - 1, intervals.count - 1)
+                progress.intervalDays = intervals[max(0, step)]
+            } else {
+                progress.streak = 0
+                progress.intervalDays = 0.25
+            }
+            progress.dueAt = now + progress.intervalDays * 86400
+        }
+    }
+
+    /// المستحق للمراجعة الآن، الأقدم استحقاقاً أولاً.
+    static func dueTopics(_ list: [SheikhTopicProgress], now: Double)
+        -> [SheikhTopicProgress] {
+        list.filter { $0.dueAt <= now }
+            .sorted { $0.dueAt < $1.dueAt }
+    }
+
+    static func reviewIntent(normalized: String) -> Bool {
+        ["شنو اراجع", "ماذا اراجع", "مراجعه اليوم", "مراجعة اليوم",
+         "وين وصلت بالدروس", "وين وصلت بالمنهج", "تقدمي بالدروس",
+         "تقدمي في الدروس", "شنو دروسي", "دروس مستحقه",
+         "شنو المستحق"].contains { normalized.contains($0) }
+    }
+
+    static func reviewReply(_ list: [SheikhTopicProgress],
+                            now: Double) -> String {
+        guard !list.isEmpty else {
+            return "لا درس مسجل بعد يا شيخ، فلا مراجعة مستحقة. قل «درس التوحيد» نبدأ من كتبك، وبعدها أختبرك وأجدول مراجعتك بحسب جوابك."
+        }
+        let due = dueTopics(list, now: now)
+        let lessons = list.reduce(0) { $0 + $1.lessons }
+        let quizzes = list.reduce(0) { $0 + $1.quizzes }
+        let correct = list.reduce(0) { $0 + $1.correct }
+        var lines = ["منهجك على جهازك يا شيخ: \(list.count) موضوعاً، \(lessons) درساً، أجبت \(correct) من \(quizzes) اختباراً."]
+        if due.isEmpty {
+            let next = list.min { $0.dueAt < $1.dueAt }
+            let days = next.map {
+                max(1, Int((($0.dueAt - now) / 86400).rounded(.up)))
+            } ?? 1
+            lines.append("لا مراجعة مستحقة الآن؛ أقربها «\(next?.topic ?? "")» بعد نحو \(days) يوم. قل «درس» بموضوع جديد أو «اختبرني في \(next?.topic ?? "")» إن أردت التقديم.")
+        } else {
+            lines.append("مستحق للمراجعة الآن (\(due.count)):")
+            for progress in due.prefix(5) {
+                lines.append("• «\(progress.topic)»: دروس \(progress.lessons)، صواب \(progress.correct) من \(progress.quizzes). قل «اختبرني في \(progress.topic)».")
+            }
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    /// سطر تقدم موضوع واحد بعد درس أو اختبار.
+    static func progressLine(_ list: [SheikhTopicProgress],
+                             topic: String) -> String? {
+        guard let progress = list.first(where: { $0.topic == key(topic) })
+        else { return nil }
+        return "تقدمك في «\(progress.topic)»: دروس \(progress.lessons)، صواب \(progress.correct) من \(progress.quizzes) اختباراً. اسألني «شنو أراجع اليوم» لجدول مراجعتك."
+    }
+}
+
 /// ذاكرة المحادثة: موضوع وكيانات وآخر سؤال وجواب ومصادر
 /// وتصحيحات المستخدم وتفضيلاته الصريحة ومستوى الاختبار.
 /// تُحفظ على الجهاز وحده بسقوف صريحة، ولا تدخل مكتبة الدين.
@@ -437,6 +737,9 @@ struct SheikhMemory: Codable {
     var quizLevel = 1
     var quizScore = 0
     var quizAsked = 0
+    /// تقدم المنهج لكل موضوع وجدولة مراجعته؛ اختياري حتى لا
+    /// تنكسر ذاكرة محفوظة من نسخة أقدم عند فك ترميزها.
+    var curriculum: [SheikhTopicProgress]? = nil
     var discussionTurn = 0
 
     mutating func recordUser(_ text: String) {
@@ -690,8 +993,12 @@ enum SheikhMind {
 
     static func hasNegation(_ normalized: String) -> Bool {
         let words = Set(SheikhDialogue.words(normalized))
+        // نفي عراقي ملتصق أيضاً: «مايصلي/مايجوز» كلمة واحدة،
+        // و«أبداً/بلا/بدون/ولا» نفي لا يلتقطه «لا/ما» وحدهما.
         return !words.intersection(
-            ["لا", "ما", "مو", "ليس", "لم", "لن", "ميصير", "ماكو"]).isEmpty
+            ["لا", "ما", "مو", "ليس", "لم", "لن", "ميصير", "ماكو",
+             "مايصير", "مايجوز", "لايجوز", "مايصلي", "ماصلي",
+             "مايصوم", "ابدا", "بلا", "بدون", "ولا"]).isEmpty
     }
 
     /// استثناء أو تضييق: «بس إذا…»، «لكن»، «إلا»، «غير أن».
@@ -781,6 +1088,11 @@ enum SheikhMind {
             lines.append("• آخر مصادر عرضتها: \(memory.lastSources.prefix(4).joined(separator: "؛ ")).")
         }
         lines.append("• مستوى اختبارك \(memory.quizLevel)، أجبت \(memory.quizScore) من \(memory.quizAsked). قل «تذكر أن…» لأحفظ حقيقة، أو «امسح ذاكرتك» لأنسى بأمرك.")
+        if let curriculum = memory.curriculum, !curriculum.isEmpty {
+            lines.append("• " + SheikhCurriculum.reviewReply(
+                curriculum, now: Date().timeIntervalSince1970)
+                .replacingOccurrences(of: "\n", with: " "))
+        }
         return lines.joined(separator: "\n")
     }
 
@@ -789,24 +1101,90 @@ enum SheikhMind {
     static let pronouns: Set<String> = [
         "هو", "هي", "هذا", "هذه", "ذلك", "فيه", "فيها", "عنه", "عنها",
         "منه", "منها", "له", "لها", "عليه", "عليها", "به", "بها", "هالشي",
-        "حكمه", "دليله", "معناه", "سببه", "حكمها", "دليلها",
+        // عراقي: «هاي/ذاك/ذيج/هذوله/بيه/وياه/إياه/وهو» ضمائر
+        // متابعة، وبلاها يضيع سؤال «هاي شنو» و«ذاك منو».
+        "هاي", "ذاك", "ذيج", "هذول", "هذوله", "ذوله", "همه",
+        "بيه", "بيها", "وياه", "وياها", "اياه", "اياها",
+        "وهو", "وهي", "فهو", "فهي", "اله", "الها",
     ]
 
-    /// متابعة بضمير تُربط بآخر موضوع وكياناته بدل بحث أعمى.
+    /// جذوع تحمل ضميراً متصلاً: «عقوبته/منهجه/رأيه/سيرته/عقيدته»
+    /// متابعة لموضوع سابق ولو غاب ضمير منفصل. قائمة جذوع معلنة
+    /// حتى لا تُقرأ «الصلاة/الله» ضميراً لمجرد انتهائها بهاء.
+    static let pronounStems: Set<String> = [
+        "حكم", "دليل", "معنا", "معني", "سبب", "عقوبت", "منهج",
+        "راي", "كلام", "قول", "مذهب", "عقيدت", "سيرت", "حال",
+        "شان", "اسم", "عمر", "موت", "عند", "اصل", "شروط",
+        "حدود", "اثر", "فضل", "منزلت", "مكانت", "حجت", "فتوي",
+    ]
+
+    static func hasPronounReference(_ words: [String]) -> Bool {
+        if !Set(words).intersection(pronouns).isEmpty { return true }
+        return words.contains { word in
+            if word.hasSuffix("ها"), word.count > 3 {
+                return pronounStems.contains(String(word.dropLast(2)))
+            }
+            if word.hasSuffix("ه"), word.count > 2 {
+                return pronounStems.contains(String(word.dropLast()))
+            }
+            return false
+        }
+    }
+
+    /// كلمات لا تصلح مرجعاً داخل الجملة: سؤال وحشو وحكم عام.
+    /// ما عداها كيان محدد («الكتاب/الربا/الصلاة/الرجل») يعني أن
+    /// الضمير يعود عليه داخل كلامه، فلا يُربط بموضوع سابق
+    /// يلوّث البحث ولا يُسأل عنه توضيحاً.
+    static let nonAntecedent: Set<String> = [
+        "شنو", "ما", "ماذا", "منو", "من", "شلون", "كيف", "ليش",
+        "لماذا", "وين", "اين", "متي", "متى", "شكد", "كم", "هل",
+        "يعني", "هسه", "بعدين", "اليوم", "يا", "شيخ", "زين",
+        "طيب", "اي", "لا", "مو", "بس", "هم", "اكو", "ماكو",
+        "حكم", "يجوز", "حلال", "حرام", "دليل", "شرع", "الشرع",
+        "بالشرع", "شرعا", "اسلام", "الاسلام", "بالاسلام",
+        "دين", "الدين", "بالدين", "قال", "يقول", "كلام",
+        "اللي", "الذي", "التي", "في", "عن", "علي", "الي",
+        "مع", "عند", "بعد", "قبل", "كان", "يكون", "صار",
+        "اريد", "ابحث", "اشرح", "اكثر", "هات", "جيب",
+    ]
+
+    static func hasOwnAntecedent(_ words: [String]) -> Bool {
+        func isSpecific(_ word: String) -> Bool {
+            !pronouns.contains(word)
+                && !nonAntecedent.contains(word)
+                && !hasPronounReference([word])
+        }
+        // ضمير منفصل مع كيان محدد في الجملة («هذا الكتاب»،
+        // «هو شنو قال عن الربا»): المرجع داخل كلامه.
+        if words.contains(where: { pronouns.contains($0) }) {
+            return words.contains(where: isSpecific)
+        }
+        // ضمير متصل وحده: كيان قبله مرجعه («الكتاب شنو اسمه»)،
+        // وكيان بعده قيد لا مرجع («شنو حكمه عند الحنفية»).
+        guard let suffixIndex = words.firstIndex(where: {
+            hasPronounReference([$0])
+        }) else { return false }
+        return words[..<suffixIndex].contains(where: isSpecific)
+    }
+
+    /// متابعة بضمير تُربط بآخر موضوع وكياناته بدل بحث أعمى،
+    /// بشرط ألا يكون للضمير مرجع محدد داخل الجملة نفسها.
     static func resolvedFollowUp(normalized: String, original: String,
                                  memory: SheikhMemory) -> String? {
         let words = SheikhDialogue.words(normalized)
         guard words.count <= 9,
-              !Set(words).intersection(pronouns).isEmpty,
+              hasPronounReference(words),
+              !hasOwnAntecedent(words),
               let topic = memory.topic, !topic.isEmpty else { return nil }
         return topic + " " + original
     }
 
-    /// غموض حقيقي: ضمير بلا مرجع، أو كلام لا موضوع له ولا سياق.
+    /// غموض حقيقي: ضمير بلا مرجع في الجملة ولا موضوع سابق.
     static func ambiguity(normalized: String,
                           memory: SheikhMemory) -> String? {
         let words = SheikhDialogue.words(normalized)
-        if !Set(words).intersection(pronouns).isEmpty,
+        if hasPronounReference(words),
+           !hasOwnAntecedent(words),
            memory.topic == nil, words.count <= 6 {
             return "تقصد منو أو شنو يا شيخ؟ ما عندنا موضوع سابق أرجع له. سمِّ الشيء باسمه وأجاوبك من مصدره."
         }
@@ -1043,13 +1421,52 @@ enum SheikhMind {
         }.prefix(limit).map { $0.key })
     }
 
-    static func evaluateQuiz(answer: String,
-                             keywords: [String]) -> (matched: [String], ratio: Double) {
-        let value = LibraryStore.normalized(answer)
-        let matched = keywords.filter { value.contains($0) }
+    /// تصحيح الاختبار بمطابقة كلمات كاملة لا أجزاء كلمات، مع
+    /// تجريد لواصق (ال/وال/بال/لل) حتى يطابق «بالصلاة» كلمة
+    /// «الصلاه»، وكشف النفي القريب: جواب ينفي لفظ النص
+    /// («ليس ترك الصلاة هو الشرك والكفر») لا ينجح بمجرد ذكر
+    /// كلماته. «لا إله إلا الله» ليست نفياً لكلمة بعدها.
+    static func evaluateQuiz(answer: String, keywords: [String])
+        -> (matched: [String], negated: [String], ratio: Double) {
+        func bare(_ word: String) -> String {
+            var value = word
+            for prefix in ["وال", "بال", "فال", "كال", "لل", "ال",
+                           "و", "ب", "ل", "ف"] where value.hasPrefix(prefix)
+                && value.count - prefix.count >= 3 {
+                value = String(value.dropFirst(prefix.count))
+                break
+            }
+            return value
+        }
+        let tokens = SheikhDialogue.words(LibraryStore.normalized(answer))
+        let bareTokens = tokens.map(bare)
+        let negations: Set<String> = ["ليس", "ليست", "مو", "ما",
+                                      "لا", "غير", "ابدا", "ماكو"]
+        var matched: [String] = []
+        var negated: [String] = []
+        for keyword in keywords {
+            let target = bare(LibraryStore.normalized(keyword))
+            guard let index = bareTokens.firstIndex(of: target)
+            else { continue }
+            let windowStart = max(0, index - 2)
+            let denied = (windowStart..<index).contains { position in
+                guard negations.contains(tokens[position]) else {
+                    return false
+                }
+                // «لا إله إلا الله»: لا النافية للجنس هنا إثبات
+                // توحيد، فلا تُحسب نفياً لما بعدها.
+                if tokens[position] == "لا", position + 1 < tokens.count,
+                   ["اله", "شريك", "ند"].contains(tokens[position + 1]) {
+                    return false
+                }
+                return true
+            }
+            if denied { negated.append(keyword) }
+            else { matched.append(keyword) }
+        }
         let ratio = keywords.isEmpty ? 0
             : Double(matched.count) / Double(keywords.count)
-        return (matched, ratio)
+        return (matched, negated, ratio)
     }
 
     static func adaptiveLesson(topic: String, passage: DisplayPassage,
@@ -1169,22 +1586,30 @@ enum SheikhDirectAnswer {
         let phrase: String
         let passage: DisplayPassage
         let score: Double
+        /// لفظ مقيد بشرط أو استثناء في سياقه، يُحمل مع الحكم.
+        var conditioned: Bool = false
     }
 
     /// أصناف الحسم بلفظ النصوص نفسها، بصيغة ما بعد التجريد.
     private static let verdictPhrases: [(String, [String])] = [
-        ("hadd", ["فاقطعوا ايديهما", "قطع يد السارق", "فاجلدوا",
+        ("hadd", ["فاقطعوا ايديهما", "قطع يد السارق",
+                  "تقطع يد السارق", "فاجلدوا",
                   "مائه جلده", "مئه جلده", "حد الزنا"]),
         ("kufr", ["فقد كفر", "بين الشرك والكفر", "اسم الكفر",
-                  "كفر", "شرك", "كافر", "مشرك"]),
+                  "يكفر", "كفر", "شرك", "كافر", "كافره",
+                  "مشرك", "مشركه"]),
         ("haram", ["حرم الربا", "لا تقربوا الزني", "كل خمر حرام",
-                   "لا يجوز", "حرام", "محرم", "حرم الله", "نهي عن",
+                   "لا يجوز", "لا يحل", "حرام", "محرم", "محرمه",
+                   "يحرم", "تحريم", "ممنوع", "محظور",
+                   "حرم الله", "نهي عن",
                    "فاجتنبوه", "اجتنبوه", "رجس"]),
-        ("wajib", ["واجب", "فرض", "يجب", "كتب عليكم"]),
-        ("bidah", ["بدعه", "محدثه", "كل بدعه ضلاله"]),
+        ("wajib", ["واجب", "واجبه", "فرض", "يجب", "اوجب",
+                   "افترض", "كتب عليكم"]),
+        ("bidah", ["كل بدعه ضلاله", "بدعه", "محدثه"]),
         ("makruh", ["مكروه", "يكره"]),
-        ("halal", ["حلال", "مباح", "يجوز", "لا باس"]),
-        ("sunnah", ["سنه", "مستحب", "يستحب"]),
+        ("halal", ["حلال", "مباح", "يجوز", "جائز", "يحل",
+                   "احل", "اباح", "لا باس"]),
+        ("sunnah", ["سنه مؤكده", "سنه", "مستحب", "يستحب"]),
     ]
 
     private static let verdictWords: Set<String> = [
@@ -1192,6 +1617,20 @@ enum SheikhDirectAnswer {
         "واجب", "فرض", "مكروه", "مباح", "سنه", "بدعه", "يصير",
         "ممنوع", "مسموح",
     ]
+
+    /// هل في الأدلة المرتبة لفظ حسم صريح قرب موضوع السؤال؟
+    /// يستعمله المدبر ليقرر مراجعة ثانية قبل أن يقول «لم أجد
+    /// لفظ حسم» أو «لم أجده في مكتبتك».
+    static func hasVerdict(
+        query: String, ranked: [SheikhMind.RankedEvidence]) -> Bool {
+        let subjectTokens = LibraryStore.tokens(query)
+            .filter { !verdictWords.contains($0) }
+        let subjectForms = PrivateBrain.queryGroups(subjectTokens)
+            .flatMap { $0 }
+        return bestVerdict(
+            ranked: ranked, subjectForms: subjectForms,
+            queryValue: LibraryStore.normalized(query)) != nil
+    }
 
     static func compose(query: String,
                         ranked: [SheikhMind.RankedEvidence],
@@ -1228,55 +1667,371 @@ enum SheikhDirectAnswer {
                       evidenceIDs: shown.map { $0.id })
     }
 
-    /// أقوى لفظ حسم قريب من موضوع السؤال في نص راجع فعلاً.
-    /// القرب شرط: لفظ «حرام» في آخر الكتاب لا يحسم سؤالاً عنه.
+    // MARK: سياق لفظ الحسم: نفي واستثناء وشرط ونسبة وسؤال
+    //
+    // لفظ «حرام» وحده لا يحسم: «ليس حراماً» عكسه، و«زعموا أنه
+    // حرام» نسبة لغيره، و«هل هو حرام؟» سؤال، و«لا دليل على أنه
+    // حرام» غياب دليل لا حكم، و«إن استحله فقد كفر» مقيد بشرطه،
+    // و«الشركة» ليست «شركاً». لذلك مطابقة كلمات كاملة لكل موضع
+    // لا أول موضع جزئي، وفحص سياق الجملة قبل قبول اللفظ.
+
+    private struct VerdictToken {
+        let text: String
+        let range: Range<String.Index>
+        let sentence: Int
+        /// شطر الجملة بين فواصل: نفي شطر لا يعبر إلى حكم شطر
+        /// آخر («العصير ليس حراماً، والخمر حرام»).
+        let clause: Int
+    }
+
+    private static func verdictTokens(
+        in haystack: String
+    ) -> (tokens: [VerdictToken], questionSentences: Set<Int>) {
+        var tokens: [VerdictToken] = []
+        var questionSentences: Set<Int> = []
+        var sentence = 0
+        var clause = 0
+        var current = ""
+        var currentStart: String.Index?
+        func flush(end: String.Index) {
+            guard let start = currentStart, !current.isEmpty else {
+                current = ""; currentStart = nil; return
+            }
+            tokens.append(VerdictToken(
+                text: current, range: start..<end,
+                sentence: sentence, clause: clause))
+            current = ""; currentStart = nil
+        }
+        var index = haystack.startIndex
+        while index < haystack.endIndex {
+            let character = haystack[index]
+            if character.isLetter || character.isNumber {
+                if currentStart == nil { currentStart = index }
+                current.append(character)
+            } else {
+                flush(end: index)
+                if character == "؟" || character == "?" {
+                    questionSentences.insert(sentence)
+                    sentence += 1
+                    clause += 1
+                } else if ".!؛\n".contains(character) {
+                    sentence += 1
+                    clause += 1
+                } else if "،,:".contains(character) {
+                    clause += 1
+                }
+            }
+            index = haystack.index(after: index)
+        }
+        flush(end: haystack.endIndex)
+        return (tokens, questionSentences)
+    }
+
+    /// صيغ كلمة بمطابقة كاملة: سوابق «وال/بال/لل/و/ف/ب/ل» ولاحقة
+    /// التنوين وجمع المذكر، بلا نزع «ة» حتى لا تصير «الشركة» شركاً.
+    private static func tokenVariants(_ token: String) -> Set<String> {
+        var variants: Set<String> = [token]
+        var bases: Set<String> = [token]
+        for prefix in ["وال", "بال", "كال", "فال", "لل", "ال"]
+        where token.hasPrefix(prefix)
+            && token.count > prefix.count + 2 {
+            bases.insert(String(token.dropFirst(prefix.count)))
+        }
+        for base in Array(bases) {
+            variants.insert(base)
+            if let first = base.first, "وفبلك".contains(first),
+               base.count > 3 {
+                variants.insert(String(base.dropFirst()))
+            }
+            for suffix in ["ون", "ين", "ا"]
+            where base.hasSuffix(suffix)
+                && base.count > suffix.count + 2 {
+                variants.insert(String(base.dropLast(suffix.count)))
+            }
+        }
+        return variants
+    }
+
+    private static func tokenMatches(_ token: String,
+                                     _ phraseToken: String) -> Bool {
+        !tokenVariants(token).isDisjoint(
+            with: tokenVariants(phraseToken))
+    }
+
+    private static func tokenIs(_ token: VerdictToken,
+                                _ markers: Set<String>) -> Bool {
+        !tokenVariants(token.text).isDisjoint(with: markers)
+    }
+
+    private static func negatedKind(_ kind: String) -> String? {
+        switch kind {
+        case "haram": return "notHaram"
+        case "kufr": return "notKufr"
+        case "wajib": return "notWajib"
+        case "bidah": return "notBidah"
+        case "makruh": return "notMakruh"
+        case "halal": return "notHalal"
+        case "sunnah": return "notSunnah"
+        default: return nil
+        }
+    }
+
+    /// أقوى لفظ حسم قريب من موضوع السؤال في نص راجع فعلاً،
+    /// بسياقه: المنفي ينقلب نفياً صريحاً أو يُرفض، والمنسوب
+    /// لزاعم أو الواقع في سؤال أو غياب الدليل لا يحسم، والمقيد
+    /// بشرط أو استثناء يُحمل قيده معه. القرب شرط أيضاً: لفظ
+    /// «حرام» في آخر الكتاب لا يحسم سؤالاً عنه، ولفظ العنوان
+    /// وحده لا يحسم بلا نص.
     private static func bestVerdict(
         ranked: [SheikhMind.RankedEvidence],
         subjectForms: [String], queryValue: String) -> Verdict? {
         var best: Verdict?
+        let subjectSet = Set(subjectForms)
         for item in ranked {
-            let haystack = QuranText.searchNormalized(
-                item.passage.heading + " " + item.passage.text)
-            let subjectAt = subjectForms.compactMap {
-                haystack.range(of: $0)?.lowerBound
+            let heading = QuranText.searchNormalized(item.passage.heading)
+            let haystack = heading + " "
+                + QuranText.searchNormalized(item.passage.text)
+            let headingEnd = haystack.index(
+                haystack.startIndex, offsetBy: heading.count)
+            let parsed = verdictTokens(in: haystack)
+            let tokens = parsed.tokens
+            guard !tokens.isEmpty else { continue }
+            // صيغ كل كلمة مرة واحدة، لا عند كل عبارة حسم.
+            let variantSets = tokens.map { tokenVariants($0.text) }
+            // مواضع الموضوع بكلمات كاملة أو صيغها، لا داخل كلمة
+            // أخرى («شرك» داخل «الشركة» ليس موضوعاً ولا حكماً).
+            var subjectAt: [(at: String.Index, clause: Int)] = []
+            for (index, token) in tokens.enumerated()
+            where !variantSets[index].isDisjoint(with: subjectSet)
+                || subjectForms.contains(where: {
+                    $0.count >= 3 && token.text.hasPrefix($0)
+                }) {
+                subjectAt.append((token.range.lowerBound, token.clause))
             }
             guard !subjectAt.isEmpty else { continue }
             for (kind, phrases) in verdictPhrases {
                 for phrase in phrases {
-                    guard let range = haystack.range(of: phrase)
-                    else { continue }
-                    let distance = subjectAt.map {
-                        abs(haystack.distance(from: $0,
-                                              to: range.lowerBound))
-                    }.min() ?? Int.max
-                    guard distance <= 260 else { continue }
-                    var score = item.coverage * 10
-                        + Double(max(0, 260 - distance)) / 26
-                        + Double(phrase.count) / 4
-                    // صنف الحسم الموافق لصيغة السؤال يتقدم لفظاً
-                    // عابراً من صنف آخر في المقطع نفسه.
-                    if kind == "kufr",
-                       queryValue.contains("كافر")
-                        || queryValue.contains("كفر") { score += 6 }
-                    if kind == "haram" || kind == "halal",
-                       queryValue.contains("حلال")
-                        || queryValue.contains("حرام")
-                        || queryValue.contains("يجوز")
-                        || queryValue.contains("يصير") { score += 6 }
-                    if kind == "wajib",
-                       queryValue.contains("واجب")
-                        || queryValue.contains("فرض") { score += 6 }
-                    if item.passage.bookID == "quran-tanzil" {
-                        score += 2
+                    let phraseTokens = phrase.split(separator: " ")
+                        .map(String.init)
+                    let phraseVariants = phraseTokens.map {
+                        tokenVariants($0)
                     }
-                    if ["bukhari", "muslim"].contains(
-                        item.passage.bookID) { score += 2 }
-                    if QuranText.searchNormalized(item.passage.heading)
-                        .contains(phrase) { score += 3 }
-                    if best == nil || score > (best?.score ?? 0) {
-                        best = Verdict(kind: kind, phrase: phrase,
-                                       passage: item.passage,
-                                       score: score)
+                    guard !phraseTokens.isEmpty,
+                          tokens.count >= phraseTokens.count
+                    else { continue }
+                    var occurrences = 0
+                    for start in 0...(tokens.count - phraseTokens.count) {
+                        var matched = true
+                        for offset in phraseTokens.indices
+                        where variantSets[start + offset].isDisjoint(
+                            with: phraseVariants[offset]) {
+                            matched = false
+                            break
+                        }
+                        guard matched else { continue }
+                        occurrences += 1
+                        if occurrences > 24 { break }
+                        let end = start + phraseTokens.count
+                        let first = tokens[start]
+                        // لفظ العنوان وحده لا يحسم بلا نص بعده.
+                        guard first.range.lowerBound >= headingEnd
+                        else { continue }
+                        // موضوع في شطر آخر أبعد حكماً ولو قرب
+                        // حرفياً عبر الفاصلة.
+                        let distance = subjectAt.map { subject in
+                            abs(haystack.distance(
+                                from: subject.at,
+                                to: first.range.lowerBound))
+                                + (subject.clause == first.clause
+                                    ? 0 : 90)
+                        }.min() ?? Int.max
+                        guard distance <= 260 else { continue }
+                        // حدود جملة اللفظ وسياقه قبلها وبعدها.
+                        var sentenceStart = start
+                        while sentenceStart > 0,
+                              tokens[sentenceStart - 1].sentence
+                                == first.sentence {
+                            sentenceStart -= 1
+                        }
+                        var sentenceEnd = end
+                        while sentenceEnd < tokens.count,
+                              tokens[sentenceEnd].sentence
+                                == first.sentence {
+                            sentenceEnd += 1
+                        }
+                        var clauseStart = start
+                        while clauseStart > sentenceStart,
+                              tokens[clauseStart - 1].clause
+                                == first.clause {
+                            clauseStart -= 1
+                        }
+                        let beforeStart = max(clauseStart, start - 9)
+                        let before = Array(tokens[beforeStart..<start])
+                        // النسبة والتصحيح والشرط بحدود الجملة،
+                        // والنفي وحده بحدود الشطر.
+                        let sentenceBeforeStart = max(
+                            sentenceStart, start - 12)
+                        let beforeSentence = Array(
+                            tokens[sentenceBeforeStart..<start])
+                        let afterEnd = min(sentenceEnd, end + 9)
+                        let after = Array(tokens[end..<afterEnd])
+                        // تصحيح صريح يقطع نسبة ما قبله: «قال
+                        // بعضهم حرام، والصحيح أنه ليس حراماً».
+                        var scopeStart = 0
+                        for (offset, token) in beforeSentence.enumerated()
+                        where tokenIs(token, ["الصحيح", "الصواب",
+                                              "الحق", "بل"]) {
+                            scopeStart = offset
+                        }
+                        let scoped = beforeSentence.isEmpty
+                            ? beforeSentence
+                            : Array(beforeSentence[scopeStart...])
+                        let scopedTexts = scoped.map(\.text)
+                        func scopedHas(_ markers: Set<String>) -> Bool {
+                            scoped.contains { tokenIs($0, markers) }
+                        }
+                        func scopedPair(_ a: String, _ b: String) -> Bool {
+                            guard scopedTexts.count >= 2 else {
+                                return false
+                            }
+                            for index in 0..<(scopedTexts.count - 1)
+                            where tokenMatches(scopedTexts[index], a)
+                                && tokenMatches(scopedTexts[index + 1], b) {
+                                return true
+                            }
+                            return false
+                        }
+                        // سؤال في النص لا حكم، ونسبة لزاعم أو
+                        // بعضهم بلا تصحيح لا حسم، وغياب الدليل
+                        // أو الثبوت ليس حكماً بالعكس ولا بالأصل.
+                        if parsed.questionSentences.contains(first.sentence),
+                           scopedHas(["هل", "اليس", "اليست"]) {
+                            continue
+                        }
+                        if scopedHas(["زعم", "زعموا", "ادعي", "ادعوا",
+                                      "قيل", "يقال", "ظن", "ظنوا"])
+                            || scopedPair("قال", "بعضهم")
+                            || scopedPair("ذهب", "بعضهم")
+                            || scopedPair("لم", "يثبت")
+                            || scopedPair("لا", "يثبت")
+                            || scopedPair("لم", "يقل")
+                            || scopedPair("لا", "دليل")
+                            || scopedPair("لا", "نعلم")
+                            || scopedPair("غير", "ثابت") {
+                            continue
+                        }
+                        // «سنة» عام وتاريخ لا سنة شرعية.
+                        if phrase == "سنه" {
+                            let next = after.first?.text ?? ""
+                            let previous = before.last?.text ?? ""
+                            if next.first?.isNumber == true
+                                || ["هجريه", "ميلاديه"].contains(next)
+                                || (["في", "عام"].contains(previous)
+                                    && next.first?.isNumber == true) {
+                                continue
+                            }
+                        }
+                        // نفي قريب قبل اللفظ، بلا «لا شك/لا بد/
+                        // غير أن» وبلا «ليس إلا» حصراً مثبتاً.
+                        var negator: String?
+                        if phraseTokens.first != "لا" {
+                            let window = Array(before.suffix(4))
+                            for (offset, token) in window.enumerated() {
+                                guard tokenIs(token, [
+                                    "ليس", "ليست", "ليسوا", "ما", "لا",
+                                    "لم", "لن", "غير", "مو", "مش",
+                                ]) else { continue }
+                                let following = offset + 1 < window.count
+                                    ? window[offset + 1].text : ""
+                                let afterNegator = Array(
+                                    window.dropFirst(offset + 1))
+                                if ["شك", "ريب", "بد"].contains(following)
+                                    || (token.text == "غير"
+                                        && following == "ان")
+                                    || afterNegator.contains(where: {
+                                        tokenIs($0, ["الا"])
+                                    }) {
+                                    continue
+                                }
+                                negator = token.text
+                            }
+                        }
+                        let exceptionAfter = after.prefix(6).contains {
+                            tokenIs($0, ["الا"])
+                        }
+                        var conditioned = exceptionAfter
+                            || scopedHas(["اذا", "لو", "بشرط", "كلما"])
+                            || after.contains {
+                                tokenIs($0, ["اذا", "بشرط"])
+                            }
+                        // «إن» أول الجملة شرط، و«من استحل/جحد»
+                        // قيد تكفير لا إطلاق.
+                        if sentenceStart < start,
+                           tokenIs(tokens[sentenceStart],
+                                   ["ان", "وان", "فان"]) {
+                            conditioned = true
+                        }
+                        if kind == "kufr",
+                           scopedHas(["استحل", "استحله", "جحد",
+                                      "انكر", "مستحلا"]) {
+                            conditioned = true
+                        }
+                        var effectiveKind = kind
+                        if let negator {
+                            if exceptionAfter,
+                               ["لا", "لم", "لن"].contains(negator) {
+                                // «لا تقطع يد السارق إلا في ربع
+                                // دينار»: حد مقيد بعتبة، لا نفي حد.
+                                conditioned = true
+                            } else if let flipped = negatedKind(kind) {
+                                effectiveKind = flipped
+                            } else {
+                                continue
+                            }
+                        }
+                        var score = item.coverage * 10
+                            + Double(max(0, 260 - distance)) / 26
+                            + Double(phrase.count) / 4
+                            + Double(phraseTokens.count)
+                        if scopedHas(["الصحيح", "الصواب"]) {
+                            score += 4
+                        }
+                        // صنف الحسم الموافق لصيغة السؤال يتقدم
+                        // لفظاً عابراً من صنف آخر في المقطع نفسه،
+                        // ونفيه الموافق كذلك.
+                        if effectiveKind == "kufr"
+                            || effectiveKind == "notKufr",
+                           queryValue.contains("كافر")
+                            || queryValue.contains("كفر") {
+                            score += 6
+                        }
+                        if ["haram", "halal", "notHaram", "notHalal"]
+                            .contains(effectiveKind),
+                           queryValue.contains("حلال")
+                            || queryValue.contains("حرام")
+                            || queryValue.contains("يجوز")
+                            || queryValue.contains("يصير") {
+                            score += 6
+                        }
+                        if effectiveKind == "wajib"
+                            || effectiveKind == "notWajib",
+                           queryValue.contains("واجب")
+                            || queryValue.contains("فرض") {
+                            score += 6
+                        }
+                        if item.passage.bookID == "quran-tanzil" {
+                            score += 2
+                        }
+                        if ["bukhari", "muslim"].contains(
+                            item.passage.bookID) {
+                            score += 2
+                        }
+                        if best == nil || score > (best?.score ?? 0) {
+                            best = Verdict(
+                                kind: effectiveKind, phrase: phrase,
+                                passage: item.passage, score: score,
+                                conditioned: conditioned)
+                        }
                     }
                 }
             }
@@ -1448,8 +2203,31 @@ enum SheikhDirectAnswer {
             headline = yesNo
                 ? "نعم يا شيخ، يجوز؛ نص كتبك يقرنه بلفظ «\(verdict.phrase)»."
                 : "هذا مباح يا شيخ بحسب نص كتبك بلفظه."
-        default:
+        // نفي صريح في النص: يُقال بنفيه كما هو، لا يُقلب
+        // إثباتاً ولا يُزاد عليه حكم آخر لم يقله النص.
+        case "notHaram":
+            headline = "لا يا شيخ، ليس حراماً بحسب نص كتبك بلفظه؛ فلا أحرّم ما نفى النص تحريمه."
+        case "notKufr":
+            headline = "لا يا شيخ، ليس كافراً ولا يكفر بهذا بحسب نص كتبك بلفظه؛ فلا أكفّر بلا نص."
+        case "notWajib":
+            headline = "لا يا شيخ، ليس واجباً بحسب نص كتبك بلفظه؛ فلا أفرضه عليك بلا نص."
+        case "notHalal":
+            headline = "لا يا شيخ، ليس حلالاً بحسب نص كتبك بلفظه؛ ولا أزيد على نفي النص حكماً لم يقله."
+        case "notBidah":
+            headline = "لا يا شيخ، ليست بدعة بحسب نص كتبك بلفظه؛ فلا أبدّع ما نفى النص عنه البدعة."
+        case "notMakruh":
+            headline = "لا يا شيخ، ليس مكروهاً بحسب نص كتبك بلفظه."
+        case "notSunnah":
+            headline = "لا يا شيخ، ليس سنة بحسب نص كتبك بلفظه؛ فلا أنسبه إلى السنة بلا نص."
+        case "sunnah":
             headline = "هذا سنة يا شيخ بحسب نص كتبك بلفظه."
+        default:
+            headline = "يا شيخ، لم أجد في كتبك لفظ حسم صريحاً، فلن أخترع حكماً."
+        }
+        var finalHeadline = headline
+        if verdict.conditioned,
+           ["kufr", "hadd"].contains(verdict.kind) {
+            finalHeadline += " بشرط النص وقيده كما في المرفق، لا إطلاقاً بلا قيده."
         }
         let kindLabel = SheikhKnowledge.kind(
             bookID: verdict.passage.bookID).label
@@ -1476,7 +2254,10 @@ enum SheikhDirectAnswer {
         } else if SheikhMind.hasException(value) {
             line2 = "استثناءك بـ«بس/لكن/إلا» يحتاج نصاً يذكر حالك المستثناة بلفظها؛ إن لم تجده في المرفق فحدّدها وأبحث بكلماتها."
         }
-        return (headline, line1 + "\n" + line2)
+        if verdict.conditioned {
+            line2 += " ولفظ النص نفسه مقيد بشرطه واستثنائه في سياقه المرفق، فلا أطلقه بلا قيده؛ اقرأ القيد بمرجعه قبل تنزيله."
+        }
+        return (finalHeadline, line1 + "\n" + line2)
     }
 
 }

@@ -228,6 +228,125 @@ final class ExternalStore: ObservableObject {
             || host == "wikidata.org" || host.hasSuffix(".wikidata.org")
     }
 
+    /// مفتاح الصفحة نفسها مهما اختلفت صيغة رابطها: http/https،
+    /// www، منفذ افتراضي، شرطة أخيرة، جزء بعد #، ووسوم تتبع.
+    /// بقية معلمات الاستعلام تبقى لأنها قد تميز صفحة عن أخرى.
+    static func canonicalURLKey(_ urlString: String) -> String {
+        let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard var parts = URLComponents(string: trimmed),
+              let rawHost = parts.host?.lowercased() else {
+            return trimmed.lowercased()
+        }
+        var host = rawHost
+        if host.hasPrefix("www.") { host = String(host.dropFirst(4)) }
+        parts.scheme = "https"
+        parts.host = host
+        if parts.port == 80 || parts.port == 443 { parts.port = nil }
+        parts.fragment = nil
+        var path = parts.path
+        while path.count > 1 && path.hasSuffix("/") { path.removeLast() }
+        parts.path = path.isEmpty ? "/" : path
+        let trackers: Set<String> = ["fbclid", "gclid", "dclid", "msclkid",
+                                     "mc_cid", "mc_eid", "igshid", "_ga"]
+        let kept = (parts.queryItems ?? []).filter {
+            !$0.name.lowercased().hasPrefix("utm_")
+                && !trackers.contains($0.name.lowercased())
+        }.sorted {
+            ($0.name, $0.value ?? "") < ($1.name, $1.value ?? "")
+        }
+        parts.queryItems = kept.isEmpty ? nil : kept
+        return parts.string ?? trimmed.lowercased()
+    }
+
+    static func hostKey(_ urlString: String) -> String {
+        var host = URL(string: urlString)?.host?.lowercased() ?? ""
+        if host.hasPrefix("www.") { host = String(host.dropFirst(4)) }
+        return host
+    }
+
+    /// درجة ترتيب عندنا لا درجة Tavily وحدها: مصدر حكومي/رسمي
+    /// النطاق يتقدم، ومنصة اجتماعية تتأخر لأنها ليست مصدراً
+    /// أولياً، والحداثة تُحسب فقط إذا طلب السؤال الحال، فلا
+    /// يُعاقب مصدر تاريخي في سؤال تاريخي. لا يثبت النطاق وحده
+    /// صدق المحتوى؛ هو تقديم قراءة ومقارنة فقط.
+    private static func effectiveScore(_ hit: TavilyHit, wantsCurrent: Bool,
+                               now: Date) -> Double {
+        var value = hit.score ?? 0.3
+        let labels = hostKey(hit.url).split(separator: ".").map(String.init)
+        let kind = labels.count >= 2 ? labels[labels.count - 2] : ""
+        let last = labels.last ?? ""
+        if kind == "gov" || last == "gov" { value += 0.18 }
+        else if kind == "mil" || last == "mil" { value += 0.12 }
+        else if kind == "edu" || last == "edu" || kind == "ac" { value += 0.08 }
+        else if last == "int" { value += 0.08 }
+        let social: Set<String> = ["facebook.com", "x.com", "twitter.com",
+                                   "tiktok.com", "instagram.com"]
+        if social.contains(hostKey(hit.url)) { value -= 0.12 }
+        if wantsCurrent, let stamp = hit.publishedDate,
+           let date = parsePublishedDate(stamp) {
+            let age = now.timeIntervalSince(date)
+            if age >= 0 && age <= 45 * 86_400 { value += 0.10 }
+            else if age > 45 * 86_400 && age <= 400 * 86_400 { value += 0.04 }
+            else if age > 5 * 365 * 86_400 { value -= 0.06 }
+        }
+        return value
+    }
+
+    static func parsePublishedDate(_ stamp: String) -> Date? {
+        let text = stamp.trimmingCharacters(in: .whitespacesAndNewlines)
+        let iso = ISO8601DateFormatter()
+        if let date = iso.date(from: text) { return date }
+        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = iso.date(from: text) { return date }
+        let day = DateFormatter()
+        day.locale = Locale(identifier: "en_US_POSIX")
+        day.timeZone = TimeZone(secondsFromGMT: 0)
+        day.dateFormat = "yyyy-MM-dd"
+        return day.date(from: String(text.prefix(10)))
+    }
+
+    /// دمج نتائج الاستعلامات: بلا ويكي، بلا تكرار صفحة، ترتيب
+    /// بدرجتنا، ثم تناوب مواقع (أفضل صفحة من كل موقع قبل
+    /// الثانية من الموقع نفسه) حتى تبقى مصادر مستقلة للمقارنة
+    /// ولا تستهلك نسخ موقع واحد مقاعد القراءة. موقع واحد وحده
+    /// (بحث YouTube مثلاً) يبقى بترتيب درجته كما كان.
+    private static func rankedHits(_ hits: [TavilyHit], query: String,
+                           limit: Int, now: Date = Date()) -> [TavilyHit] {
+        let normalized = LibraryStore.normalized(query)
+        let wantsCurrent = ["اليوم", "حاليا", "الان", "اخر", "سعر",
+                            "رئيس", "حكومه", "انتخابات", "اخبار"]
+            .contains { normalized.contains($0) }
+        var bestByPage: [String: (Double, TavilyHit)] = [:]
+        for hit in hits where !isExcludedHost(hit.url) {
+            let key = canonicalURLKey(hit.url)
+            let score = effectiveScore(hit, wantsCurrent: wantsCurrent,
+                                       now: now)
+            if let existing = bestByPage[key], existing.0 >= score {
+                continue
+            }
+            bestByPage[key] = (score, hit)
+        }
+        let scored = bestByPage.values.sorted {
+            $0.0 != $1.0 ? $0.0 > $1.0 : $0.1.url < $1.1.url
+        }
+        var queues: [String: [(Double, TavilyHit)]] = [:]
+        for entry in scored {
+            queues[hostKey(entry.1.url), default: []].append(entry)
+        }
+        var ranked: [TavilyHit] = []
+        while ranked.count < limit {
+            let heads = queues.values.compactMap { $0.first }.sorted {
+                $0.0 != $1.0 ? $0.0 > $1.0 : $0.1.url < $1.1.url
+            }
+            if heads.isEmpty { break }
+            for head in heads where ranked.count < limit {
+                ranked.append(head.1)
+                queues[hostKey(head.1.url)]?.removeFirst()
+            }
+        }
+        return ranked
+    }
+
     /// استعلامات متعددة لبحث عميق خلف الكواليس بلا نافذة يشاهدها
     /// المستخدم: الأصلي، ثم صيغة مصدر رسمي، ثم صيغة حداثة.
     /// للعراق وحكامه ونظامه صيغ رسمية مخصصة، فالمعرفة حالية من
@@ -309,17 +428,12 @@ final class ExternalStore: ObservableObject {
             return outcome
         }
 
-        // دمج الاستعلامات: تصفية ويكي، إزالة تكرار الرابط مع إبقاء
-        // الأعلى درجة، وترتيب بدرجة Tavily.
-        var bestByURL: [String: TavilyHit] = [:]
-        for hit in allHits where !Self.isExcludedHost(hit.url) {
-            if let existing = bestByURL[hit.url],
-               (existing.score ?? 0) >= (hit.score ?? 0) { continue }
-            bestByURL[hit.url] = hit
-        }
-        var ranked = bestByURL.values
-            .sorted { ($0.score ?? 0) > ($1.score ?? 0) }
-        ranked = Array(ranked.prefix(deep ? 10 : 8))
+        // دمج الاستعلامات: تصفية ويكي، إزالة تكرار الصفحة نفسها
+        // بصيغ رابط مختلفة، تقديم المصدر الرسمي والحديث عند سؤال
+        // حالي، وتناوب المواقع حتى لا يحتكر موقع واحد القراءة
+        // والمقارنة المستقلة.
+        let ranked = Self.rankedHits(allHits, query: trimmed,
+                                     limit: deep ? 10 : 8)
 
         var extractedText: [String: String] = [:]
         let readCount = min(deep ? 6 : 4, ranked.count)
@@ -605,34 +719,203 @@ final class ExternalStore: ObservableObject {
             .joined(separator: " ")
     }
 
-    /// أفضل مقطعين من نص الصفحة بحسب كلمات السؤال، بلا إعادة صياغة.
-    private static func bestPassages(from page: String, query: String) -> String {
-        let queryTokens = LibraryStore.tokens(query)
-        var chunks: [String] = []
-        for paragraph in page.components(separatedBy: "\n") {
-            let text = cleaned(paragraph)
-            guard text.count >= 40 else { continue }
-            var rest = Substring(text)
-            while rest.count > 700 {
-                let cut = rest.index(rest.startIndex, offsetBy: 700)
-                chunks.append(String(rest[..<cut]))
-                rest = rest[cut...]
+    /// جمل نص واحد بحدودها، فلا يُقطع مقطع في وسط جملة أو كلمة.
+    private static func passageSentences(_ text: String) -> [String] {
+        var sentences: [String] = []
+        var current = ""
+        for character in text {
+            current.append(character)
+            if ".؟!؛…".contains(character) {
+                let sentence = cleaned(current)
+                if !sentence.isEmpty { sentences.append(sentence) }
+                current = ""
             }
-            if !rest.isEmpty { chunks.append(String(rest)) }
         }
+        let tail = cleaned(current)
+        if !tail.isEmpty { sentences.append(tail) }
+        return sentences
+    }
+
+    /// مقاطع الصفحة: فقرات كما هي، والطويلة تُحزم جملاً كاملة
+    /// حتى 650 حرفاً، والسطر القصير المفتاحي (تاريخ/اسم) لا يُحذف.
+    private static func passageChunks(from page: String) -> [String] {
+        var chunks: [String] = []
+        let capped = String(page.prefix(120_000))
+        for paragraph in capped.components(separatedBy: "\n") {
+            let text = cleaned(paragraph)
+            guard text.count >= 15 else { continue }
+            if text.count <= 650 {
+                chunks.append(text)
+                continue
+            }
+            var current = ""
+            for sentence in passageSentences(text) {
+                if sentence.count > 650 {
+                    if !current.isEmpty { chunks.append(current); current = "" }
+                    var piece = ""
+                    for word in sentence.split(separator: " ") {
+                        if piece.count + word.count + 1 > 650, !piece.isEmpty {
+                            chunks.append(piece)
+                            piece = ""
+                        }
+                        piece += (piece.isEmpty ? "" : " ") + word
+                    }
+                    if !piece.isEmpty { chunks.append(piece) }
+                } else if current.count + sentence.count + 1 > 650,
+                          !current.isEmpty {
+                    chunks.append(current)
+                    current = sentence
+                } else {
+                    current += (current.isEmpty ? "" : " ") + sentence
+                }
+            }
+            if !current.isEmpty { chunks.append(current) }
+        }
+        return chunks
+    }
+
+    /// صيغ كلمة مطبّعة بلا لواصق عربية شائعة، فتطابق «وفاته»
+    /// «وفاة» و«بالصلاة» «الصلاة»، ولا تطابق «إدارة» «دار» لأن
+    /// المطابقة على كلمة كاملة لا على جزء منها.
+    private static func passageWordVariants(_ word: String) -> Set<String> {
+        var variants: Set<String> = [word]
+        let prefixes = ["وال", "فال", "بال", "كال", "لل", "ال",
+                        "و", "ف", "ب", "ل", "ك"]
+        for _ in 0..<2 {
+            for variant in Array(variants) {
+                for prefix in prefixes where variant.hasPrefix(prefix) {
+                    let rest = String(variant.dropFirst(prefix.count))
+                    if rest.count >= 3 { variants.insert(rest) }
+                }
+            }
+        }
+        let suffixes = ["ها", "هم", "هن", "نا", "كم", "كن", "ه", "ي", "ك"]
+        for variant in Array(variants) {
+            for suffix in suffixes where variant.hasSuffix(suffix) {
+                let rest = String(variant.dropLast(suffix.count))
+                guard rest.count >= 3 else { continue }
+                variants.insert(rest)
+                if rest.hasSuffix("ت") {
+                    variants.insert(String(rest.dropLast()) + "ه")
+                }
+            }
+        }
+        return variants
+    }
+
+    /// درجة مقطع: كلمات السؤال مجتمعة في جملة واحدة أولاً، ثم
+    /// تغطية الكلمات، ثم تكرارها بسقف، فلا يتقدم مقطع نثرت فيه
+    /// الكلمات على فقرة كاملة أو قائمة تنقل.
+    private static func passageScore(
+        _ chunk: String, queryVariants: [Set<String>],
+        cache: inout [String: Set<String>]
+    ) -> (score: Int, coverage: Int, words: Set<String>) {
+        let words = LibraryStore.normalized(chunk)
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { $0.count > 1 }
+        var wordVariants: [Set<String>] = []
+        for word in words {
+            if let cached = cache[word] {
+                wordVariants.append(cached)
+            } else {
+                let variants = passageWordVariants(word)
+                cache[word] = variants
+                wordVariants.append(variants)
+            }
+        }
+        var coverage = 0
+        var frequency = 0
+        for query in queryVariants {
+            var count = 0
+            for variants in wordVariants where !variants.isDisjoint(with: query) {
+                count += 1
+            }
+            if count > 0 {
+                coverage += 1
+                frequency += min(count, 3)
+            }
+        }
+        var sentenceMax = 0
+        if coverage > 0 {
+            for sentence in passageSentences(chunk) {
+                let sentenceWords = LibraryStore.normalized(sentence)
+                    .components(separatedBy: CharacterSet.alphanumerics.inverted)
+                    .filter { $0.count > 1 }
+                var matched = 0
+                for query in queryVariants {
+                    var found = false
+                    for word in sentenceWords {
+                        let variants = cache[word]
+                            ?? passageWordVariants(word)
+                        if !variants.isDisjoint(with: query) {
+                            found = true
+                            break
+                        }
+                    }
+                    if found { matched += 1 }
+                }
+                sentenceMax = max(sentenceMax, matched)
+                if sentenceMax == coverage { break }
+            }
+        }
+        let score = coverage == 0 ? 0
+            : sentenceMax * 10 + coverage * 4 + frequency
+        return (score, coverage, Set(words))
+    }
+
+    /// أفضل مقطعين من نص الصفحة بحسب كلمات السؤال، بلا إعادة صياغة،
+    /// وبترتيب الصفحة نفسه، وبلا مقطع شبه مكرر يستهلك المقعدين.
+    private static func bestPassages(from page: String, query: String) -> String {
+        let chunks = passageChunks(from: page)
         guard !chunks.isEmpty else { return String(cleaned(page).prefix(900)) }
-        let scored = chunks.enumerated().map { index, chunk -> (Int, Int, String) in
-            let normalized = LibraryStore.normalized(chunk)
-            let hits = queryTokens.filter { normalized.contains($0) }.count
-            return (hits, -index, chunk)
-        }.sorted { ($0.0, $0.1) > ($1.0, $1.1) }
-        var picked: [String] = []
-        var seen = Set<String>()
-        for entry in scored where picked.count < 2 {
-            let key = String(entry.2.prefix(80))
-            if seen.insert(key).inserted { picked.append(entry.2) }
+        let queryTokens = LibraryStore.tokens(query)
+        var queryVariants: [Set<String>] = []
+        for token in queryTokens {
+            queryVariants.append(passageWordVariants(token))
         }
-        return String(picked.joined(separator: " … ").prefix(1400))
+        var candidates: [(index: Int, score: Int, coverage: Int,
+                          chunk: String, words: Set<String>)] = []
+        var variantCache: [String: Set<String>] = [:]
+        for (index, chunk) in chunks.enumerated() {
+            let result = passageScore(chunk, queryVariants: queryVariants,
+                                      cache: &variantCache)
+            candidates.append((index, result.score, result.coverage,
+                               chunk, result.words))
+        }
+        let ranked = candidates.sorted { left, right in
+            if left.score != right.score { return left.score > right.score }
+            return left.index < right.index
+        }
+        // لا كلمة من السؤال في الصفحة: أول مقطع جوهري، لا ترويسة
+        // التنقل في أعلى الصفحة تُعرض كأنها الجواب.
+        guard let best = ranked.first, best.coverage > 0 else {
+            if let substantial = chunks.first(where: { $0.count >= 200 }) {
+                return String(substantial.prefix(900))
+            }
+            let longest = chunks.max { $0.count < $1.count } ?? ""
+            return String(longest.prefix(900))
+        }
+        var picked: [(index: Int, chunk: String, words: Set<String>)] = []
+        for candidate in ranked where picked.count < 2 {
+            guard candidate.coverage > 0 else { continue }
+            var duplicate = false
+            for chosen in picked {
+                if chosen.chunk == candidate.chunk { duplicate = true }
+                let union = chosen.words.union(candidate.words).count
+                let shared = chosen.words.intersection(candidate.words).count
+                if union > 0, chosen.words.count >= 8,
+                   Double(shared) / Double(union) > 0.75 {
+                    duplicate = true
+                }
+            }
+            if !duplicate {
+                picked.append((candidate.index, candidate.chunk,
+                               candidate.words))
+            }
+        }
+        let ordered = picked.sorted { $0.index < $1.index }
+        return String(ordered.map { $0.chunk }
+            .joined(separator: " … ").prefix(1400))
     }
 }
 

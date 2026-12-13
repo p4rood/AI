@@ -10,7 +10,7 @@ struct Passage: Codable, Identifiable, Hashable {
     let text: String
 }
 
-enum BookCategory: String, Codable, Hashable {
+enum BookCategory: String, Codable, Hashable, Sendable {
     case trusted
     case hostile
 }
@@ -62,7 +62,7 @@ struct StoredChunk: Codable {
     }
 }
 
-struct DisplayPassage: Codable, Hashable, Identifiable {
+struct DisplayPassage: Codable, Hashable, Identifiable, Sendable {
     let id: String
     let bookID: String
     let bookTitle: String
@@ -83,36 +83,60 @@ struct InstalledInfo: Codable {
 }
 
 /// قارئ أسطر متدفق: لا يحمل كتاباً كاملاً في الذاكرة.
+/// مؤشر قراءة داخل المخزن لا حذف من أوله مع كل سطر: الحذف
+/// كان يزيح بقية قطعة 64KB كلها عند كل سطر، فقراءة فهرس
+/// كتاب من مئات آلاف الأسطر تنسخ أضعاف حجمه. يُضغط المخزن
+/// مرة عند تجاوز المؤشر 64KB فيبقى سقفه قطعتين وسطراً.
 final class LineReader {
     private let handle: FileHandle
     private var buffer = Data()
+    /// موضع بدء السطر التالي داخل المخزن.
+    private var cursor = 0
     private var finished = false
     /// إزاحة البايت التي بدأ عندها آخر سطر أُرجع، لبناء فهرس المقاطع.
     private(set) var lineStartOffset: Int64 = 0
-    private var offset: Int64 = 0
+    /// إزاحة أول بايت في المخزن داخل الملف.
+    private var bufferOffset: Int64 = 0
 
     init?(_ url: URL) {
         guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
         self.handle = handle
     }
 
+    private func compactIfNeeded() {
+        guard cursor >= 64 * 1024 || cursor == buffer.count,
+              cursor > 0 else { return }
+        buffer = Data(buffer.dropFirst(cursor))
+        bufferOffset += Int64(cursor)
+        cursor = 0
+    }
+
     func nextLine() -> String? {
         while true {
-            if let newline = buffer.firstIndex(of: 0x0A) {
-                let line = buffer[..<newline]
-                lineStartOffset = offset
-                offset += Int64(newline - buffer.startIndex + 1)
-                buffer.removeSubrange(...newline)
-                return String(decoding: line, as: UTF8.self)
-                    .trimmingCharacters(in: CharacterSet(charactersIn: "\r"))
+            let start = buffer.index(buffer.startIndex, offsetBy: cursor)
+            if let newline = buffer[start...].firstIndex(of: 0x0A) {
+                var line = buffer[start..<newline]
+                lineStartOffset = bufferOffset + Int64(cursor)
+                cursor = newline - buffer.startIndex + 1
+                // قصّ \r من الطرفين بالبايت كما كان
+                // trimmingCharacters، بلا إنشاء CharacterSet
+                // ومسح نص عند كل سطر من مئات الآلاف.
+                while line.first == 0x0D { line = line.dropFirst() }
+                while line.last == 0x0D { line = line.dropLast() }
+                let text = String(decoding: line, as: UTF8.self)
+                compactIfNeeded()
+                return text
             }
             if finished {
-                guard !buffer.isEmpty else { return nil }
-                lineStartOffset = offset
-                offset += Int64(buffer.count)
-                defer { buffer.removeAll() }
-                return String(decoding: buffer, as: UTF8.self)
+                guard cursor < buffer.count else { return nil }
+                lineStartOffset = bufferOffset + Int64(cursor)
+                let text = String(decoding: buffer[start...],
+                                  as: UTF8.self)
+                cursor = buffer.count
+                compactIfNeeded()
+                return text
             }
+            compactIfNeeded()
             // read(upToCount:) يرمي خطأ Swift قابلاً للالتقاط، بخلاف
             // readData(ofLength:) الذي قد يرفع استثناء Objective-C يُنهي التطبيق.
             let piece = (try? handle.read(upToCount: 64 * 1024)) ?? nil
@@ -363,6 +387,45 @@ final class LibraryStore: ObservableObject {
 
     // MARK: بحث استخراجي
 
+    /// عمل مستقل لكل كتاب بتوازٍ محدود: ثلاثة كتب معاً على الأكثر
+    /// مهما كثرت المثبتة، فلا تتضاعف ذاكرة الفهارس وقوائم المرشحين
+    /// بلا سقف على جهاز 8GB، ولا ينتظر كتاب صغير كتاباً ضخماً قبله
+    /// كما كان في البحث المتسلسل. النتائج تُرجع بترتيب المدخلات
+    /// نفسه لا بترتيب الإنجاز، فدمج المصادر وترتيبها لا يتغيران.
+    /// onStart يُستدعى على الخيط الرئيس قبل بدء كل عنصر فعلاً.
+    nonisolated static func boundedParallel<T: Sendable>(
+        count: Int, limit: Int,
+        onStart: (@MainActor (Int) -> Void)? = nil,
+        work: @escaping @Sendable (Int) -> T
+    ) async -> [T] {
+        guard count > 0 else { return [] }
+        let window = max(1, min(limit, count))
+        return await withTaskGroup(of: (Int, T).self) { group in
+            var results = [T?](repeating: nil, count: count)
+            var next = 0
+            while next < window {
+                let index = next
+                next += 1
+                await onStart?(index)
+                group.addTask(priority: .userInitiated) {
+                    (index, work(index))
+                }
+            }
+            while let (index, value) = await group.next() {
+                results[index] = value
+                if next < count {
+                    let following = next
+                    next += 1
+                    await onStart?(following)
+                    group.addTask(priority: .userInitiated) {
+                        (following, work(following))
+                    }
+                }
+            }
+            return results.compactMap { $0 }
+        }
+    }
+
     /// onBook يُستدعى قبل مسح كل كتاب فعلاً، ليعرض المؤشر اسم الكتاب
     /// الجاري بحثه لا مرحلة مخترعة.
     func search(_ query: String, category: BookCategory,
@@ -399,14 +462,26 @@ final class LibraryStore: ObservableObject {
                     (10_000.0 - Double($0.offset), $0.element)
                 })
             }
-            for book in Catalog.books where book.id != "quran-tanzil"
-                && installed[book.id] != nil {
-                searchStatus = "يبحث في \(book.title)…"
-                onBook?(book.title)
-                let found = await Task.detached(priority: .userInitiated) {
-                    Self.searchChunks(bookID: book.id, title: book.title,
-                                      query: query, groups: groups, hidden: hidden)
-                }.value
+            // الكتب ملفاتها وفهارسها مستقلة، فتُبحث ثلاثة معاً
+            // بسقف ذاكرة، وتُلحق نتائجها بترتيب الكتالوج نفسه.
+            let targets = Catalog.books.filter {
+                $0.id != "quran-tanzil" && installed[$0.id] != nil
+            }
+            let targetIDs = targets.map { $0.id }
+            let targetTitles = targets.map { $0.title }
+            let perBook = await Self.boundedParallel(
+                count: targets.count, limit: 3,
+                onStart: { [weak self] index in
+                    self?.searchStatus = "يبحث في \(targetTitles[index])…"
+                    onBook?(targetTitles[index])
+                },
+                work: { index in
+                    Self.searchChunks(bookID: targetIDs[index],
+                                      title: targetTitles[index],
+                                      query: query, groups: groups,
+                                      hidden: hidden)
+                })
+            for found in perBook {
                 scored.append(contentsOf: found)
             }
         }
@@ -423,53 +498,87 @@ final class LibraryStore: ObservableObject {
                     heading: "", text: passage.text, category: category, provisional: false)))
             }
         }
-        let result = scored.sorted { $0.0 > $1.0 }.prefix(10).map { $0.1 }
+        let result = Self.mergeScored(scored, groups: groups, limit: 10)
         KnowledgeCache.shared.store(result, for: cacheKey)
         return result
     }
 
-    /// بحث موجه في كتاب واحد لروابط ذاكرة العلم: آية إلى
-    /// تفسير الطبري، وحديث إلى شرح فتح الباري، بمرجع اللفظ
-    /// وبصمته. الرابط مرشح بسببه وثقته، لا ادعاء مضمون.
+    /// روابط ذاكرة العلم من الدليل المعروض: آية إلى تفسير
+    /// الطبري، وبخاري إلى فتح الباري وعكسه، وأي مقطع يستشهد
+    /// بآية صراحة إلى نصها من القرآن نفسه، وكتاب عالم يذكر
+    /// مرجع حديث برقمه إلى مرشحه في الصحيحين بثقة أدنى مع
+    /// بيان احتمال اختلاف الرقم. الرابط مرشح بسببه وثقته،
+    /// لا ادعاء مضمون، وسقفه ستة فلا جدار خلف «المزيد».
     func relatedEvidence(for primary: [DisplayPassage]) async -> [DisplayPassage] {
         var related: [DisplayPassage] = []
-        for passage in primary {
-            let targetID: String?
-            switch passage.bookID {
-            case "quran-tanzil": targetID = "tabari"
-            case "bukhari": targetID = "fath-al-bari"
-            default: targetID = nil
-            }
-            guard let targetID, installed[targetID] != nil,
-                  let target = Catalog.books.first(where: { $0.id == targetID })
-            else { continue }
-            let query = SheikhKnowledge.linkQuery(for: passage)
-            let tokens = Self.tokens(query)
-            guard !tokens.isEmpty else { continue }
-            let groups = PrivateBrain.queryGroups(tokens)
-            let hidden = hiddenPassageIDs
-            let found = await Task.detached(priority: .utility) {
-                Self.searchChunks(bookID: targetID, title: target.title,
-                                  query: query, groups: groups, hidden: hidden)
-            }.value
+        func appendLabelled(_ candidate: DisplayPassage,
+                            link: KnowledgeLink) {
+            guard related.count < 6,
+                  !related.contains(where: { $0.id == candidate.id })
+            else { return }
+            related.append(DisplayPassage(
+                id: candidate.id, bookID: candidate.bookID,
+                bookTitle: candidate.bookTitle,
+                locator: candidate.locator,
+                heading: "\(link.relation) — \(link.reason) (ثقة الرابط \(link.confidence)٪). "
+                    + candidate.heading,
+                text: candidate.text, category: candidate.category,
+                provisional: candidate.provisional,
+                fullText: candidate.fullText))
+        }
+        for passage in primary where related.count < 6 {
             let sourceNode = SheikhKnowledge.node(for: passage)
-            for (_, candidate) in found.prefix(4) {
-                let candidateNode = SheikhKnowledge.node(for: candidate)
-                guard let link = SheikhKnowledge.link(
-                    from: sourceNode, to: candidateNode),
-                      !related.contains(where: { $0.id == candidate.id })
+            // آية مستشهد بها بمرجع صريح: نصها الحرفي من
+            // القرآن المحمل مباشرة، بلا بحث ولا ملخص.
+            if passage.bookID != "quran-tanzil",
+               let ref = sourceNode.verseRefs.first {
+                await QuranStore.shared.ensureLoaded()
+                if let verse = QuranStore.shared.verseDisplay(ref: ref),
+                   let link = SheikhKnowledge.link(
+                       from: sourceNode,
+                       to: SheikhKnowledge.node(for: verse)) {
+                    appendLabelled(verse, link: link)
+                }
+            }
+            let targetIDs: [String]
+            switch passage.bookID {
+            case "quran-tanzil":
+                targetIDs = ["tabari"]
+            case "bukhari":
+                targetIDs = ["fath-al-bari"]
+            case "fath-al-bari":
+                targetIDs = ["bukhari"]
+            case "muslim":
+                // لا شرح مسلم محمل، فلا يُنسب فتح الباري إليه؛
+                // يبقى رابط الآية المستشهد بها إن وجد.
+                targetIDs = []
+            default:
+                targetIDs = sourceNode.hadithRefs.isEmpty
+                    ? [] : ["bukhari", "muslim"]
+            }
+            for targetID in targetIDs where related.count < 6 {
+                guard installed[targetID] != nil,
+                      let target = Catalog.books.first(
+                          where: { $0.id == targetID })
                 else { continue }
-                let labelled = DisplayPassage(
-                    id: candidate.id, bookID: candidate.bookID,
-                    bookTitle: candidate.bookTitle,
-                    locator: candidate.locator,
-                    heading: "\(link.relation) — \(link.reason) (ثقة الرابط \(link.confidence)٪). "
-                        + candidate.heading,
-                    text: candidate.text, category: candidate.category,
-                    provisional: candidate.provisional,
-                    fullText: candidate.fullText)
-                related.append(labelled)
-                break
+                let query = SheikhKnowledge.linkQuery(for: passage)
+                let tokens = Self.tokens(query)
+                guard !tokens.isEmpty else { continue }
+                let groups = PrivateBrain.queryGroups(tokens)
+                let hidden = hiddenPassageIDs
+                let found = await Task.detached(priority: .utility) {
+                    Self.searchChunks(
+                        bookID: targetID, title: target.title,
+                        query: query, groups: groups, hidden: hidden)
+                }.value
+                let candidates = found.prefix(10).map { pair in
+                    (score: pair.0,
+                     node: SheikhKnowledge.node(for: pair.1))
+                }
+                guard let best = SheikhKnowledge.bestCandidateIndex(
+                    from: sourceNode, candidates: candidates)
+                else { continue }
+                appendLabelled(found[best.index].1, link: best.link)
             }
         }
         return related
@@ -680,7 +789,9 @@ final class LibraryStore: ObservableObject {
                 continue
             }
             if word.hasPrefix("__") { continue }
-            let matching = forms.filter { word.contains($0) }
+            let matching = forms.filter {
+                PrivateBrain.wordMatches(word, form: $0)
+            }
             guard !matching.isEmpty else { continue }
             for pair in line[line.index(after: tab)...].split(separator: ",") {
                 let parts = pair.split(separator: ":")
@@ -819,8 +930,85 @@ final class LibraryStore: ObservableObject {
         return Array(scored.sorted { $0.0 > $1.0 }.prefix(10))
     }
 
+    /// دمج نتائج المصادر قبل إعادة الترتيب: درجات TF-IDF داخل كل
+    /// كتاب ودرجة مقاطع PDF ليست على مقياس واحد، فالقص العالمي
+    /// بالدرجة الخام كان يجعل مصدراً واحداً يحتكر المقاعد الباقية
+    /// بعد آيات القرآن وتضيع أفضل أدلة الكتب الأخرى قبل أن تراها
+    /// إعادة الترتيب أصلاً. الدمج: القرآن أولاً كما كان، ثم تناوب
+    /// بين المصادر (أفضل مقطع من كل مصدر قبل الثاني من المصدر
+    /// نفسه)، وأولوية المصدر بأعلى تغطية لمجموعات السؤال في أفضل
+    /// مقاطعه ثم بترتيب ظهوره. داخل المصدر يبقى ترتيب درجته.
+    nonisolated static func mergeScored(
+        _ scored: [(Double, DisplayPassage)], groups: [[String]],
+        limit: Int
+    ) -> [DisplayPassage] {
+        var seen: Set<String> = []
+        var unique: [(Double, DisplayPassage)] = []
+        for item in scored where seen.insert(item.1.id).inserted {
+            unique.append(item)
+        }
+        let quran = unique.filter { $0.1.bookID == "quran-tanzil" }
+            .sorted { $0.0 > $1.0 }
+        var result = quran.prefix(limit).map { $0.1 }
+        guard result.count < limit else { return result }
+        var bySource: [String: [(Double, DisplayPassage)]] = [:]
+        var sourceOrder: [String] = []
+        for item in unique where item.1.bookID != "quran-tanzil" {
+            if bySource[item.1.bookID] == nil {
+                sourceOrder.append(item.1.bookID)
+            }
+            bySource[item.1.bookID, default: []].append(item)
+        }
+        for source in sourceOrder {
+            bySource[source]?.sort { $0.0 > $1.0 }
+        }
+        func coverage(_ passage: DisplayPassage) -> Double {
+            guard !groups.isEmpty else { return 0 }
+            let haystack = normalized(passage.heading + " " + passage.text)
+            let words = PrivateBrain.haystackWords(haystack,
+                                                   groups: groups)
+            let matched = groups.filter { group in
+                group.contains {
+                    PrivateBrain.formMatches($0, in: haystack,
+                                             words: words)
+                }
+            }.count
+            return Double(matched) / Double(groups.count)
+        }
+        let rankedSources = sourceOrder.enumerated().sorted { first, second in
+            let firstBest = bySource[first.element]?.first.map {
+                coverage($0.1)
+            } ?? 0
+            let secondBest = bySource[second.element]?.first.map {
+                coverage($0.1)
+            } ?? 0
+            if firstBest != secondBest { return firstBest > secondBest }
+            return first.offset < second.offset
+        }.map { $0.element }
+        var round = 0
+        while result.count < limit {
+            var added = false
+            for source in rankedSources {
+                let items = bySource[source] ?? []
+                if round < items.count {
+                    result.append(items[round].1)
+                    added = true
+                    if result.count >= limit { break }
+                }
+            }
+            if !added { break }
+            round += 1
+        }
+        return result
+    }
+
     nonisolated static func score(_ haystack: String, groups: [[String]]) -> Double {
-        let matched = groups.filter { group in group.contains { haystack.contains($0) } }
+        let words = PrivateBrain.haystackWords(haystack, groups: groups)
+        let matched = groups.filter { group in
+            group.contains {
+                PrivateBrain.formMatches($0, in: haystack, words: words)
+            }
+        }
         let required = max(1, (groups.count + 1) / 2)
         guard matched.count >= required else { return 0 }
         return Double(matched.count * 10 + (matched.count == groups.count ? 15 : 0))
@@ -839,15 +1027,66 @@ final class LibraryStore: ObservableObject {
     nonisolated static func tokens(_ text: String) -> [String] {
         // القائمة بصيغة ما بعد التطبيع: «على» تصبح «علي» و«إلى» تصبح «الي».
         // كلمات سؤال وحشو فصحى وعراقية: «شنو حكم الغناء» يبحث عن
-        // حكم وغناء لا عن شنو، فلا تستهلك مجموعة مطلوبة في الترتيب.
+        // الغناء لا عن شنو، فلا تستهلك مجموعة مطلوبة في الترتيب.
         let stop: Set<String> = ["ما", "ماذا", "كيف", "هل", "في", "من", "الي", "علي", "عن",
                                  "درس", "اختبرني", "اختبار", "علمني", "ان", "هو", "هي", "لي", "اريد", "ابحث", "قول", "قال",
                                  "شنو", "ليش", "شلون", "وين", "منو", "شكد", "هسه", "اكو", "يعني",
                                  "متي", "اين", "لماذا", "الذي", "التي", "هذا", "هذه", "ذلك",
-                                 "ايضا", "جدا", "عند", "غير", "كل", "بين", "لدي", "ذو"]
-        return Array(Set(normalized(text)
+                                 "ايضا", "جدا", "عند", "غير", "كل", "بين", "لدي", "ذو",
+                                 "يا", "انا", "اني", "انت", "انته", "احنا", "نحن"]
+        let rawWords = normalized(text)
             .components(separatedBy: CharacterSet.alphanumerics.inverted)
-            .filter { $0.count > 1 && !stop.contains($0) }))
+            .filter { $0.count > 1 }
+        // نداء «يا شيخ» و«شيخ» أول الكلام إطار مخاطبة لا موضوع،
+        // إلا «شيخ الإسلام» فلقب يبقى. بلا هذا كان «يا شيخ ما حكم
+        // شرب الخمر» خمس مجموعات وشرطها ثلاثاً فتُرفض آية الخمر
+        // نفسها لأنها لا تحمل «يا/شيخ/حكم/شرب».
+        var words: [String] = []
+        for (index, word) in rawWords.enumerated() {
+            if word == "شيخ" || word == "الشيخ" {
+                let previous = index > 0 ? rawWords[index - 1] : ""
+                let next = index + 1 < rawWords.count
+                    ? rawWords[index + 1] : ""
+                if previous == "يا"
+                    || (index == 0 && next != "الاسلام") {
+                    continue
+                }
+            }
+            if !stop.contains(word) { words.append(word) }
+        }
+        // إطار السؤال والحكم: «حكم/دليل/حديث/آية» ولفظ الحسم
+        // «حلال/حرام/يجوز» ليست موضوعاً ما دام بقي موضوع غيرها،
+        // فلا تخفف شرط مطابقة المجموعات وترفض النص الحاسم الذي
+        // لا يحمل لفظ السؤال. إن كان السؤال كله إطاراً («الفرق
+        // بين الحلال والحرام») بقيت كلماته كما هي فهي موضوعه.
+        // أسماء الموضوع «الشرك/البدعة/السنة» ليست إطاراً وتبقى.
+        let framing: Set<String> = [
+            "حكم", "احكام", "دليل", "ادله", "حديث", "احاديث",
+            "ايه", "ايات", "سوره", "فرق", "مقارنه", "سؤال", "عندي",
+            "كلي", "قلي", "احجي", "احكي", "اشرح", "تشرح", "وضح",
+            "فهمني", "عرفني", "اعرف", "اذكر", "هات", "جيب", "ممكن",
+            "حلال", "حرام", "يجوز", "جائز", "جايز", "يصير", "ميصير",
+            "مايصير", "واجب", "واجبه", "مكروه", "مكروهه", "مباح",
+            "ممنوع", "مسموح", "محرم", "محرمه", "مستحب",
+        ]
+        func canonical(_ word: String) -> String {
+            for prefix in ["وال", "بال", "كال", "فال", "لل", "ال"]
+            where word.hasPrefix(prefix)
+                && word.count > prefix.count + 2 {
+                return String(word.dropFirst(prefix.count))
+            }
+            return word
+        }
+        let subject = words.filter { !framing.contains(canonical($0)) }
+        let chosen = subject.isEmpty ? words : subject
+        // ترتيب أول ظهور بلا تكرار: Set كان يخلط ترتيب كلمات
+        // السؤال بين تشغيل وآخر فتتغير المجموعات وعرض المطابق.
+        var seen: Set<String> = []
+        var result: [String] = []
+        for word in chosen where seen.insert(word).inserted {
+            result.append(word)
+        }
+        return result
     }
 
     // MARK: محلل OpenITI mARkdown

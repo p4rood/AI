@@ -216,8 +216,24 @@ private struct SettingsView: View {
             }
             Section("النواة العصبية الخاصة") {
                 Text(model.neural.progressText).font(.caption)
-                Text("تتعلم على جهازك والتطبيق مفتوح وخامل فقط: من عقد كتبك المحمّلة وتصحيحاتك الصريحة، بدفعات صغيرة وتقدم ظاهر هنا، وتتوقف عند تفاعلك أو حرارة الجهاز أو ضعف البطارية. لا تتعلم ديناً من الويب أو المحادثة، ولا تدربت على نص القرآن.")
+                Text(SheikhExternalMemory.shared.summaryText)
                     .font(.caption)
+                Text(SheikhVisualMemory.shared.summaryText)
+                    .font(.caption)
+                Text("تتدرب وحدها على جهازك والتطبيق مفتوح وخامل فقط، دورة بعد دورة بلا نهاية محددة: من عقد كتبك المحمّلة وتصحيحاتك الصريحة، وتقبل الدفعة فقط إن لم تفسد مجسّاتها الذهبية وإلا رجعت الأوزان، وتحفظ تقدمها ببصمة ونسخة احتياطية لتستأنف من حيث وقفت بعد الإغلاق والفتح. تتوقف عند تفاعلك أو حرارة الجهاز أو ضعف البطارية أو زر الإيقاف المؤقت. ادعاءات الجماعات والشبهات والمقاطع تتعلمها في ذاكرة خارجية معزولة بمصادرها وتواريخها وتقيس كل ادعاء إلى قرآنك وكتبك (وافقت/خالفت/لم يثبت/لم أجده) وتعيد قياس القديم خاملاً، فلا تصير عقيدة ولا دليلاً ولا أوزاناً دينية. لا تدربت على نص القرآن، ولا تعمل والتطبيق مغلق لأن iPadOS يوقفه.")
+                    .font(.caption)
+                if let reason = model.neural.learningPauseReason {
+                    Text(reason).font(.caption)
+                }
+                Button(model.neural.learningEnabled
+                       ? "إيقاف مؤقت للتدريب الذاتي"
+                       : "استئناف التدريب الذاتي") {
+                    if model.neural.learningEnabled {
+                        model.neural.pauseLearning()
+                    } else {
+                        model.neural.resumeLearning()
+                    }
+                }
                 Toggle("التعلّم على الجهاز عند الخمول",
                        isOn: Binding(get: { model.neural.learningEnabled },
                                      set: { model.neural.learningEnabled = $0 }))
