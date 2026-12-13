@@ -809,11 +809,20 @@ final class LibraryStore: ObservableObject {
     func searchExactPhrase(_ phrase: String) async -> [DisplayPassage] {
         let words = Self.phraseWords(phrase)
         guard words.count >= 2 else { return [] }
-        let cacheKey = "exact|" + words.joined(separator: " ") + "|"
-            + installed.keys.sorted().joined(separator: ",") + "|"
-            + String(hiddenPassageIDs.count) + "|"
-            + books.map { "\($0.id.uuidString):\($0.passages.count)" }
-                .joined(separator: ",")
+        // مفتاح مفكك بأنواع صريحة: سلاسل + الطويلة بأنواع
+        // ضمنية أثقلت فحص أنواع المترجم على iPad.
+        let wordsKey: String = words.joined(separator: " ")
+        let installedKey: String =
+            installed.keys.sorted().joined(separator: ",")
+        var bookKeys: [String] = []
+        for book in books {
+            bookKeys.append("\(book.id.uuidString):\(book.passages.count)")
+        }
+        let booksKey: String = bookKeys.joined(separator: ",")
+        let cacheKey: String = [
+            "exact", wordsKey, installedKey,
+            String(hiddenPassageIDs.count), booksKey,
+        ].joined(separator: "|")
         if let cached = KnowledgeCache.shared.result(for: cacheKey) {
             return cached
         }
@@ -889,10 +898,21 @@ final class LibraryStore: ObservableObject {
             guard let tab = line.firstIndex(of: "\t") else { return nil }
             let word = String(line[..<tab])
             if wanted.contains(word) {
-                postings[word] = Set(line[line.index(after: tab)...]
-                    .split(separator: ",").compactMap {
-                        $0.split(separator: ":").first.flatMap { Int($0) }
-                    }.filter { $0 >= 0 && $0 < chunkCount })
+                // حلقة صريحة بدل split/compactMap/flatMap/filter
+                // متداخلة بأنواع ضمنية: هذا التعبير وحده قيس
+                // أبطأ تعبير في Library، وفشل فحص أنواعه على
+                // iPad في 0.1.30. السلوك نفسه حرفياً.
+                let tail: Substring = line[line.index(after: tab)...]
+                var ordinals: Set<Int> = []
+                for pair in tail.split(separator: ",") {
+                    let fields: [Substring] = pair.split(separator: ":")
+                    guard let first: Substring = fields.first,
+                          let ordinal: Int = Int(first) else { continue }
+                    if ordinal >= 0 && ordinal < chunkCount {
+                        ordinals.insert(ordinal)
+                    }
+                }
+                postings[word] = ordinals
             }
             return word
         }
@@ -938,25 +958,28 @@ final class LibraryStore: ObservableObject {
             }
         }
         guard postings.count == wanted.count else { return [] }
-        let lists = postings.values.sorted { $0.count < $1.count }
-        var candidates = lists[0]
+        let lists: [Set<Int>] =
+            postings.values.sorted { $0.count < $1.count }
+        var candidates: Set<Int> = lists[0]
         for list in lists.dropFirst() { candidates.formIntersection(list) }
         guard let handle = try? FileHandle(forReadingFrom: chunksURL(bookID))
         else { return [] }
         defer { try? handle.close() }
         let decoder = JSONDecoder()
-        return candidates.sorted().compactMap { ord in
+        var found: [DisplayPassage] = []
+        for ord in candidates.sorted() {
             guard let chunk = readChunk(handle: handle,
                                         offset: offsets[ord],
-                                        decoder: decoder),
-                  !hidden.contains(chunk.id),
-                  containsPhrase(chunk.heading + " " + chunk.text,
-                                 words: words) else { return nil }
-            return DisplayPassage(
+                                        decoder: decoder) else { continue }
+            if hidden.contains(chunk.id) { continue }
+            let joined: String = chunk.heading + " " + chunk.text
+            if !containsPhrase(joined, words: words) { continue }
+            found.append(DisplayPassage(
                 id: chunk.id, bookID: bookID, bookTitle: title,
                 locator: chunk.locator, heading: chunk.heading,
-                text: chunk.text, category: .trusted, provisional: true)
+                text: chunk.text, category: .trusted, provisional: true))
         }
+        return found
     }
 
     /// روابط ذاكرة العلم من الدليل المعروض: آية إلى تفسير
