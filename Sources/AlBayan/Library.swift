@@ -29,6 +29,10 @@ struct Book: Codable, Identifiable, Hashable {
 struct CatalogFile {
     let label: String
     let url: String
+    /// الحجم الخام المفحوص عند تثبيت الرابط بالتزام؛ صفر يعني
+    /// غير مثبت، فلا يدخل المزامنة التلقائية حتى يثبت حجمه
+    /// ويحسب ضد سقف التخزين قبل التنزيل لا بعده.
+    var expectedBytes: Int64 = 0
 }
 
 struct CatalogBook: Identifiable {
@@ -40,6 +44,91 @@ struct CatalogBook: Identifiable {
     let blockedReason: String?
 
     var isBlocked: Bool { blockedReason != nil }
+}
+
+/// خطة مزامنة مكتبة واحدة: ما ينزّل الآن بترتيب الكتالوج،
+/// وما تخطي ولماذا. نقية قابلة للاختبار بلا شبكة.
+struct LibrarySyncPlan: Equatable {
+    var queue: [String] = []
+    var skippedInstalled: [String] = []
+    var skippedBlocked: [String] = []
+    var skippedDeleted: [String] = []
+    var deferredOverCap: [String] = []
+    /// تقدير التخزين الدائم للمخطط: الخام × معامل المشتقات.
+    var estimatedBytes: Int64 = 0
+}
+
+/// مزامنة تلقائية عند فتح التطبيق (طلب المستخدم 2026-12-13
+/// 11:25: كل الكتب المتفق عليها محملة تلقائياً لا كل مرة):
+/// القرآن أولاً بمخزنه الموثق، ثم كل كتاب متاح قانوناً وغير
+/// مثبت، كتاباً بعد كتاب لا بالتوازي. المثبت السليم لا يعاد،
+/// والمحجوب لا يدخل أبداً، وما حذفه المستخدم صراحة لا تعيده
+/// المزامنة صامتاً بل بطلب يدوي صريح، وفشل كتاب لا يوقف
+/// الباقي ولا يمسح مثبتاً، ولا حلقة إعادة سريعة: الناقص
+/// يعاد في فتح لاحق أو بطلب. سقف التخزين الدائم الذي يديره
+/// التطبيق 7,000,000,000 بايت (طلب 11:34، تخزين لا RAM):
+/// يحسب قبل التنزيل بالخام المثبت ×4 تقديراً للمقاطع والفهرس
+/// وعقد المعرفة، وما كسر السقف أو جهل حجمه يؤجل معلناً
+/// ويكمل الأصغر اللاحق إن وسعه السقف.
+enum LibrarySyncPlanner {
+    static let storageCapBytes: Int64 = 7_000_000_000
+    static let derivedMultiplier: Int64 = 4
+
+    static func plan(books: [CatalogBook], installed: Set<String>,
+                     explicitlyDeleted: Set<String>,
+                     includeDeleted: Bool, currentBytes: Int64,
+                     capBytes: Int64 = storageCapBytes) -> LibrarySyncPlan {
+        var result = LibrarySyncPlan()
+        var seen: Set<String> = []
+        var projected = currentBytes
+        for book in books {
+            // القرآن له مخزنه الموثق بالبصمة ويزامن قبل الكتب.
+            if book.id == "quran-tanzil" { continue }
+            guard seen.insert(book.id).inserted else { continue }
+            if book.isBlocked {
+                result.skippedBlocked.append(book.id)
+                continue
+            }
+            if installed.contains(book.id) {
+                result.skippedInstalled.append(book.id)
+                continue
+            }
+            if explicitlyDeleted.contains(book.id), !includeDeleted {
+                result.skippedDeleted.append(book.id)
+                continue
+            }
+            let raw = book.files.reduce(Int64(0)) { $0 + $1.expectedBytes }
+            // حجم غير مثبت أو كاسر للسقف: تأجيل معلن لا تنزيل أعمى.
+            guard raw > 0 else {
+                result.deferredOverCap.append(book.id)
+                continue
+            }
+            let estimate = raw * derivedMultiplier
+            guard projected + estimate <= capBytes else {
+                result.deferredOverCap.append(book.id)
+                continue
+            }
+            projected += estimate
+            result.estimatedBytes += estimate
+            result.queue.append(book.id)
+        }
+        return result
+    }
+
+    /// تنفيذ متسلسل بترتيب الخطة: فشل كتاب يسجل ويكمل
+    /// التالي، والمعرف المكرر لا ينفذ مرتين.
+    static func runQueue(_ ids: [String],
+                         install: (String) async -> Bool)
+        async -> (succeeded: [String], failed: [String]) {
+        var succeeded: [String] = []
+        var failed: [String] = []
+        var seen: Set<String> = []
+        for id in ids where seen.insert(id).inserted {
+            if await install(id) { succeeded.append(id) }
+            else { failed.append(id) }
+        }
+        return (succeeded, failed)
+    }
 }
 
 struct StoredChunk: Codable {
@@ -157,6 +246,12 @@ final class LibraryStore: ObservableObject {
     @Published var searchStatus: String?
     /// مقاطع أخفاها المستخدم من نسخته المحلية؛ المصدر نفسه لا يُحرَّف.
     @Published private(set) var hiddenPassageIDs: Set<String> = []
+    /// كتب حذفها المستخدم صراحة: المزامنة التلقائية لا تعيدها
+    /// صامتاً، وتنزيل يدوي صريح وحده يلغي العلامة.
+    @Published private(set) var explicitlyDeleted: Set<String> = []
+    /// حالة مزامنة المكتبة الظاهرة: تقدم وملخص وفشل معلن.
+    @Published private(set) var syncStatus: String?
+    private var syncing = false
 
     private var documents: URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -164,6 +259,7 @@ final class LibraryStore: ObservableObject {
     private var legacyURL: URL { documents.appendingPathComponent("albayan-library.json") }
     private var manifestURL: URL { documents.appendingPathComponent("albayan-catalog.json") }
     private var hiddenURL: URL { documents.appendingPathComponent("albayan-hidden.json") }
+    private var deletedURL: URL { documents.appendingPathComponent("albayan-deleted-catalog.json") }
     nonisolated static var booksDirectory: URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("AlBayanBooks", isDirectory: true)
@@ -199,6 +295,36 @@ final class LibraryStore: ObservableObject {
            let saved = try? JSONDecoder().decode(Set<String>.self, from: data) {
             hiddenPassageIDs = saved
         }
+        if let data = try? Data(contentsOf: deletedURL),
+           let saved = try? JSONDecoder().decode(Set<String>.self, from: data) {
+            // علامة حذف لكتاب صار مثبتاً لا معنى لها.
+            explicitlyDeleted = saved.filter { installed[$0] == nil }
+        }
+    }
+
+    private func saveDeleted() {
+        if let data = try? JSONEncoder().encode(explicitlyDeleted) {
+            try? data.write(to: deletedURL, options: .atomic)
+        }
+    }
+
+    /// الحجم الفعلي الحالي لملفات الكتب المدارة (مقاطع وفهارس
+    /// وعقد)، بعدّ أحجام الملفات لا قراءة محتواها، لحساب
+    /// سقف 7GB قبل أي تنزيل جديد.
+    private func currentManagedBytes() -> Int64 {
+        guard let walker = FileManager.default.enumerator(
+            at: Self.booksDirectory,
+            includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey])
+        else { return 0 }
+        var total: Int64 = 0
+        for case let url as URL in walker {
+            let values = try? url.resourceValues(
+                forKeys: [.fileSizeKey, .isRegularFileKey])
+            if values?.isRegularFile == true {
+                total += Int64(values?.fileSize ?? 0)
+            }
+        }
+        return total
     }
 
     func hidePassage(_ id: String) {
@@ -219,10 +345,13 @@ final class LibraryStore: ObservableObject {
 
     // MARK: تنزيل وفهرسة كتاب مرشح
 
-    func install(_ book: CatalogBook) async {
+    /// explicit: طلب يدوي من المستخدم يلغي علامة حذفه الصريح
+    /// عند النجاح؛ المزامنة التلقائية تمرر false فلا تلغيها.
+    @discardableResult
+    func install(_ book: CatalogBook, explicit: Bool = true) async -> Bool {
         // القرآن له مخزنه الموثق بالبصمة، لا محلل كتب OpenITI.
         guard book.id != "quran-tanzil",
-              !book.isBlocked, !busy.contains(book.id) else { return }
+              !book.isBlocked, !busy.contains(book.id) else { return false }
         busy.insert(book.id)
         defer { busy.remove(book.id) }
         let directory = Self.booksDirectory.appendingPathComponent(book.id, isDirectory: true)
@@ -272,17 +401,70 @@ final class LibraryStore: ObservableObject {
             status[book.id] = indexed
                 ? "مثبت محلياً مع فهرس بحث سريع: \(totalChunks) مقطعاً. نص رقمي مؤقت غير مدقق."
                 : "مثبت محلياً: \(totalChunks) مقطعاً. نص رقمي مؤقت غير مدقق. سيُبنى فهرس البحث عند أول بحث."
+            if explicit, explicitlyDeleted.remove(book.id) != nil {
+                saveDeleted()
+            }
+            return true
         } catch {
             try? FileManager.default.removeItem(at: temporary)
             status[book.id] = "تعذّر التنزيل أو الفهرسة: \(error.localizedDescription)"
+            return false
         }
     }
 
+    /// مزامنة تلقائية عند الفتح: الناقص المتاح قانوناً فقط،
+    /// متسلسلاً في الخلفية بلا حجب المحادثة. نداءان متزامنان
+    /// لا ينتجان تنزيلين: الثاني يرجع فوراً. فشل كتاب يعلن
+    /// في حالته ويكمل الباقي، ويعاد الناقص في فتح لاحق.
+    func syncLibraryAutomatically() async {
+        await runSync(includeDeleted: false, automatic: true)
+    }
+
+    /// زر يدوي صريح: يشمل ما حذفه المستخدم صراحة لأنه طلبه
+    /// الآن بنفسه، والمحجوب لا يدخل حتى هنا.
     func installAllAvailable() async {
-        for book in Catalog.books where book.id != "quran-tanzil"
-            && !book.isBlocked && installed[book.id] == nil {
-            await install(book)
+        await runSync(includeDeleted: true, automatic: false)
+    }
+
+    private func runSync(includeDeleted: Bool, automatic: Bool) async {
+        guard !syncing else { return }
+        syncing = true
+        defer { syncing = false }
+        let plan = LibrarySyncPlanner.plan(
+            books: Catalog.books,
+            installed: Set(installed.keys),
+            explicitlyDeleted: explicitlyDeleted,
+            includeDeleted: includeDeleted,
+            currentBytes: currentManagedBytes())
+        guard !plan.queue.isEmpty else {
+            if automatic {
+                syncStatus = plan.deferredOverCap.isEmpty
+                    ? "المكتبة مكتملة محلياً؛ لا تنزيل عند هذا الفتح."
+                    : "أُجّل \(plan.deferredOverCap.count) كتاباً لسقف التخزين 7GB أو حجم غير مثبت."
+            }
+            return
         }
+        var done = 0
+        let outcome = await LibrarySyncPlanner.runQueue(plan.queue) { id in
+            guard let book = Catalog.books.first(where: { $0.id == id })
+            else { return false }
+            done += 1
+            self.syncStatus = "مزامنة المكتبة: \(book.title) "
+                + "(\(done) من \(plan.queue.count))… أول مرة تحتاج "
+                + "اتصالاً وقد تطول، والمحادثة تعمل أثناءها."
+            return await self.install(book, explicit: !automatic)
+        }
+        var parts = ["ثُبّت \(outcome.succeeded.count)"]
+        if !outcome.failed.isEmpty {
+            parts.append("تعذّر \(outcome.failed.count) وسيعاد الناقص في فتح لاحق أو بطلبك")
+        }
+        if !plan.deferredOverCap.isEmpty {
+            parts.append("أُجّل \(plan.deferredOverCap.count) لسقف 7GB")
+        }
+        if !plan.skippedDeleted.isEmpty {
+            parts.append("بقي \(plan.skippedDeleted.count) محذوفاً بطلبك لا يعود تلقائياً")
+        }
+        syncStatus = "مزامنة المكتبة: " + parts.joined(separator: "، ") + "."
     }
 
     func removeCatalog(_ book: CatalogBook) {
@@ -291,7 +473,9 @@ final class LibraryStore: ObservableObject {
         try? FileManager.default.removeItem(
             at: Self.booksDirectory.appendingPathComponent(book.id, isDirectory: true))
         installed[book.id] = nil
-        status[book.id] = "حُذف من الجهاز. يمكن تنزيله أو استبدال طبعته لاحقاً."
+        explicitlyDeleted.insert(book.id)
+        saveDeleted()
+        status[book.id] = "حُذف من الجهاز بطلبك، ولن تعيده المزامنة التلقائية. تنزيل يدوي صريح وحده يعيده أو يستبدل طبعته."
         saveManifest()
     }
 
@@ -498,7 +682,7 @@ final class LibraryStore: ObservableObject {
                     heading: "", text: passage.text, category: category, provisional: false)))
             }
         }
-        let result = Self.mergeScored(scored, groups: groups, limit: 10)
+        let result = Self.mergeScored(scored, groups: groups, limit: 14)
         KnowledgeCache.shared.store(result, for: cacheKey)
         return result
     }
@@ -943,13 +1127,39 @@ final class LibraryStore: ObservableObject {
         limit: Int
     ) -> [DisplayPassage] {
         var seen: Set<String> = []
+        var seenTexts: Set<String> = []
         var unique: [(Double, DisplayPassage)] = []
         for item in scored where seen.insert(item.1.id).inserted {
+            // كبت تكرار حرفي بين الكتب قبل حجز المقاعد: مقطع
+            // الواسطية داخل مجموع الفتاوى أو رسالة داخل مجموع
+            // كان يأخذ مقعدين بمرجعين ويطرد مصدراً آخر. البصمة
+            // نص مطبع كاملاً (حركات وعلامات لا تصنع فرقاً)،
+            // والأول بترتيب الكتالوج مرجعه المفضل. اختلاف كلمة
+            // قيد واحدة يبقي المقطعين، والقصير جداً لا يكبت فقد
+            // يكون موضعين مختلفين بلفظ واحد.
+            let words = normalized(item.1.text)
+                .components(separatedBy: CharacterSet.alphanumerics.inverted)
+                .filter { !$0.isEmpty }
+            if words.count >= 4 {
+                let fingerprint = words.joined(separator: " ")
+                guard seenTexts.insert(fingerprint).inserted else {
+                    continue
+                }
+            }
             unique.append(item)
         }
         let quran = unique.filter { $0.1.bookID == "quran-tanzil" }
             .sorted { $0.0 > $1.0 }
-        var result = quran.prefix(limit).map { $0.1 }
+        // مخزون داخلي لا عرض: مقعد مضمون لكل مصدر غير القرآن
+        // قبل ملء الآيات، فخمس آيات بسقف عشرة لا تُسقط سادس
+        // كتاب كامل التغطية منهجياً. أولوية القرآن في العرض
+        // باقية في إعادة الترتيب.
+        let otherSources = Set(unique.filter {
+            $0.1.bookID != "quran-tanzil"
+        }.map { $0.1.bookID }).count
+        let quranSeats = otherSources == 0 ? limit
+            : max(1, limit - min(otherSources, max(0, limit - 1)))
+        var result = quran.prefix(quranSeats).map { $0.1 }
         guard result.count < limit else { return result }
         var bySource: [String: [(Double, DisplayPassage)]] = [:]
         var sourceOrder: [String] = []
@@ -999,6 +1209,10 @@ final class LibraryStore: ObservableObject {
             if !added { break }
             round += 1
         }
+        for item in quran where result.count < limit
+            && !result.contains(where: { $0.id == item.1.id }) {
+            result.append(item.1)
+        }
         return result
     }
 
@@ -1015,7 +1229,31 @@ final class LibraryStore: ObservableObject {
     }
 
     nonisolated static func normalized(_ text: String) -> String {
-        var value = text.folding(options: [.diacriticInsensitive, .caseInsensitive],
+        // نزع الحركات العربية صراحة: folding وحده لا ينزعها في
+        // كل بيئة، ف«مَا حُكْمُ الْخَمْرِ» كان يبقى بحركاته ولا
+        // يطابق كلمات السؤال ولا نصوص الكتب. الألف الفوقية ألف
+        // في البحث (الْعَٰلَمِينَ ← العالمين) لا تحذف.
+        var stripped = text
+        if text.unicodeScalars.contains(where: {
+            (0x064B...0x065F).contains($0.value)
+                || (0x06D6...0x06ED).contains($0.value)
+                || $0.value == 0x0670
+        }) {
+            var scalars: [UnicodeScalar] = []
+            scalars.reserveCapacity(text.unicodeScalars.count)
+            for scalar in text.unicodeScalars {
+                switch scalar.value {
+                case 0x064B...0x065F, 0x06D6...0x06ED:
+                    continue
+                case 0x0670:
+                    scalars.append("ا")
+                default:
+                    scalars.append(scalar)
+                }
+            }
+            stripped = String(String.UnicodeScalarView(scalars))
+        }
+        var value = stripped.folding(options: [.diacriticInsensitive, .caseInsensitive],
                                  locale: Locale(identifier: "ar"))
         for (from, to) in [("إ", "ا"), ("أ", "ا"), ("آ", "ا"), ("ٱ", "ا"),
                            ("ى", "ي"), ("ة", "ه"), ("ـ", "")] {

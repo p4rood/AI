@@ -481,9 +481,12 @@ enum SheikhDoctrineGuard {
             }
             if !parts.isEmpty, !verified {
                 violations.append("اقتباس لم يتحقق حرفياً في السجلات")
+                // بلا علامتي اقتباس: الاستبدال المقتبس كان
+                // غير متحقق بدوره، وإعادة البحث من البداية
+                // تستبدله بنفسه بلا نهاية فتعلّق التطبيق.
                 result.replaceSubrange(
                     open.lowerBound..<close.upperBound,
-                    with: "«حذفت اقتباساً لم أتحقق من حرفيته في سجلات كتبك»")
+                    with: "[حذفت اقتباساً لم أتحقق من حرفيته في سجلات كتبك]")
                 search = result.startIndex..<result.endIndex
             } else {
                 search = close.upperBound..<result.endIndex
@@ -527,12 +530,15 @@ enum SheikhDoctrineGuard {
             violations.append("مجاملة افتتاحية حذفت")
         }
 
-        // حكم بلا سجل: يُمنع ويُبنى «لم أجده» مكانه.
-        if evidence.isEmpty, assertsRuling(text),
+        // حكم بلا سجل موثوق: يُمنع ويُبنى «لم أجده» مكانه.
+        // المعادي وحده للتحذير والرد لا دليل حكم، ولو كان
+        // في الأدلة المعروضة أو المزيد.
+        if all.allSatisfy({ $0.category != .trusted }),
+           assertsRuling(text),
            !text.contains("لم أجده في مكتبتك") {
             return Review(text: rebuild(question: question,
                                         evidence: []),
-                          violations: ["حكم بلا دليل من الكتب"],
+                          violations: ["حكم بلا سجل موثوق من الكتب"],
                           rebuilt: true, foundation: foundation)
         }
 

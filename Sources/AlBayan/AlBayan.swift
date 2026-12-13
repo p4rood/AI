@@ -252,9 +252,12 @@ private struct SettingsView: View {
                 }
             }
             Section("الكتب المختارة") {
-                Text("التنزيل صريح أول مرة من OpenITI، ثم العمل دون اتصال. كل نص مرشح موسوم: نص رقمي مؤقت غير مدقق، ليس الطبعة المطبوعة المرشحة. العزو: OpenITI، الترخيص CC BY-NC-SA 4.0.")
+                Text("عند كل فتح تُزامَن المكتبة تلقائياً في الخلفية: القرآن أولاً ثم كل كتاب متاح قانوناً وغير مثبت، كتاباً بعد كتاب، والمثبت لا يعاد والمحذوف بطلبك لا يعود صامتاً. أول مرة تحتاج اتصالاً وقد تطول، ثم العمل دون اتصال. كل نص مرشح موسوم: نص رقمي مؤقت غير مدقق، ليس الطبعة المطبوعة المرشحة. العزو: OpenITI، الترخيص CC BY-NC-SA 4.0.")
                     .font(.caption)
-                Button("نزّل كل المتاح قانوناً") {
+                if let syncStatus = model.store.syncStatus {
+                    Text(syncStatus).font(.caption)
+                }
+                Button("نزّل كل المتاح قانوناً الآن") {
                     Task { await model.store.installAllAvailable() }
                 }
                 ForEach(Catalog.books) { book in
@@ -291,7 +294,10 @@ private struct SettingsView: View {
         if let info = model.store.installed[book.id] {
             return "مثبت محلياً: \(info.chunkCount) مقطعاً. نص رقمي مؤقت غير مدقق."
         }
-        return "غير منزّل بعد."
+        if model.store.explicitlyDeleted.contains(book.id) {
+            return "حذفته بطلبك؛ لن يعود تلقائياً، وتنزيل يدوي صريح يعيده."
+        }
+        return "غير منزّل بعد؛ ستزامنه المزامنة التلقائية عند الفتح."
     }
 }
 
@@ -300,6 +306,11 @@ private struct LibraryView: View {
 
     var body: some View {
         List {
+            if let syncStatus = model.store.syncStatus {
+                Section("مزامنة المكتبة التلقائية") {
+                    Text(syncStatus).font(.caption)
+                }
+            }
             Section("القرآن أولاً، ثم الكتب المختارة — نصوصها الرقمية مؤقتة غير مدققة") {
                 ForEach(Catalog.books) { book in
                     VStack(alignment: .leading, spacing: 6) {
@@ -324,6 +335,10 @@ private struct LibraryView: View {
                             ProgressView()
                             Text(model.store.status[book.id] ?? "يعمل…").font(.caption)
                         } else if model.store.installed[book.id] == nil {
+                            if model.store.explicitlyDeleted.contains(book.id) {
+                                Text("حذفته بطلبك؛ لن يعود تلقائياً.")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
                             Button("نزّل وفهرس") { Task { await model.store.install(book) } }
                             if let status = model.store.status[book.id] {
                                 Text(status).font(.caption).foregroundStyle(.red)

@@ -296,10 +296,17 @@ final class AppModel: ObservableObject {
         // والهوية والحدود وإفصاح القرآن في الإعدادات والمكتبة.
         messages = [ChatMessage(isUser: false, text:
             "وعليكم السلام يا شيخ، حياك الله. اسألني من كتبك، أو عن أي شخصية أو واقعة فأبحث لك بمصادر.")]
-        // تنزيل القرآن تلقائياً عند أول تشغيل في الخلفية؛
-        // المحادثة والكيبورد والصوت حاضرون فوراً ولا ينتظرونه.
+        // مزامنة مكتبة تلقائية عند كل فتح في الخلفية: القرآن
+        // أولاً بمخزنه الموثق، ثم كل كتاب متفق عليه متاح
+        // قانوناً وغير مثبت، كتاباً بعد كتاب. المثبت لا يعاد،
+        // والمحجوب لا يدخل، والمحذوف صراحة لا يعود صامتاً.
+        // المحادثة والكيبورد والصوت حاضرون فوراً ولا ينتظرونها.
         let quranStore = quran
-        Task { await quranStore.ensureLoaded() }
+        let libraryStore = store
+        Task {
+            await quranStore.ensureLoaded()
+            await libraryStore.syncLibraryAutomatically()
+        }
         // تعلّم النواة من كتبه المحمّلة والتطبيق مفتوح وخامل
         // فقط، بدفعات صغيرة وتقدم ظاهر في الإعدادات.
         Task { [weak self] in
@@ -556,6 +563,39 @@ final class AppModel: ObservableObject {
             await answer(SheikhGuard.defenseQuery(normalized: value),
                          speakAnswer: speakAnswer)
             return
+        }
+
+        // فتوى واقعة ناقصة قبل التفكيك والبحث: حكم أو حال شخص
+        // عن فعل مبهم («فعلت كذا، هل خرجت من الملة؟») يسأل عن
+        // الواقعة الحاسمة أولاً، فلا يرمى نص كفر على ما لم يسمَّ
+        // ولا يتفتت السؤال المركب إلى بحث أعمى. الفعل المسمى
+        // يمر كما هو إلى مساره والكتب.
+        if pendingQuiz == nil,
+           let incident = SheikhMind.incidentClarification(
+               normalized: value, original: text) {
+            await replyDialogue(incident, speakAnswer: speakAnswer)
+            return
+        }
+
+        // التفكيك بعد التصحيح والحارس مباشرة: تأخيره كان يجعل
+        // أول مسار يطابق المركّب كله يبتلع بقية الأجزاء («تذكر
+        // أني ساكن بالرمادي؟ شنو حكم الربا؟» حقيقة واحدة، وآية
+        // وسؤال حكم آية وحدها). الاستثناءات معلنة: نص تعليق
+        // طويل، واختبار أو توضيح معلق يعالجان بسياقهما لاحقاً.
+        let longComment = text.count >= 300
+            && ["علق", "تعليق", "رد علي", "رد على", "شنو رايك"]
+                .contains { value.contains(LibraryStore.normalized($0)) }
+        if !longComment, pendingQuiz == nil,
+           pendingClarification == nil
+               || SheikhDialogue.words(value).count > 4 {
+            let earlyParts = SheikhMind.splitCompound(original: text)
+            if earlyParts.count >= 2 {
+                note("سؤالك مركّب يا شيخ، فككته إلى \(earlyParts.count) أجزاء وأعالجها واحداً واحداً: " + earlyParts.enumerated().map { "\($0.offset + 1). \($0.element)" }.joined(separator: " | "))
+                for part in earlyParts {
+                    await route(part, speakAnswer: speakAnswer)
+                }
+                return
+            }
         }
 
         // تفضيل صريح يُحفظ ويُطبق، لا يُبحث عنه في الكتب.
@@ -945,37 +985,30 @@ final class AppModel: ObservableObject {
             }
         }
 
-        if value.contains("تراجع") {
-            activity = .executing("أنفذ: أتراجع عن الإخفاء…")
-            undoHide(); return
-        }
-        if value.contains("احذف") && (value.contains("هذه الصفحه") || value.contains("الصفحه") ||
-                                      value.contains("هذا المقطع") || value.contains("احذفها") || value.contains("غير جيده")) {
-            if let passage = currentPassage {
-                pendingPassageHide = passage
-            } else {
-                note("لا صفحة مقطع مفتوحة الآن (الشاشة: \(currentScreenID))، فلن أخمن ما تريد حذفه. افتح المقطع أولاً.")
+        // أمر تطبيق مثبت واحد بترتيب الكلام من قرار نقي مقاس،
+        // لا مطابقة جزئية بترتيب قواعد تنفذ المنفي والمذكور.
+        if let command = SheikhMind.appCommand(normalized: value) {
+            switch command {
+            case "undoHide":
+                activity = .executing("أنفذ: أتراجع عن الإخفاء…")
+                undoHide()
+            case "hidePage":
+                if let passage = currentPassage {
+                    pendingPassageHide = passage
+                } else {
+                    note("لا صفحة مقطع مفتوحة الآن (الشاشة: \(currentScreenID))، فلن أخمن ما تريد حذفه. افتح المقطع أولاً.")
+                }
+            case "stopSpeaking":
+                await perform(.stopSpeaking); note("أوقفت النطق.")
+            case "back": await perform(.back)
+            case "home": await perform(.home)
+            case "openLibrary": await perform(.openLibrary)
+            case "openSettings": await perform(.openSettings)
+            case "openConversation": await perform(.openConversation)
+            case "openWeb": await perform(.openWeb)
+            default: break
             }
             return
-        }
-        if value.contains("اوقف الصوت") || value.contains("اسكت") || value.contains("قاطع") {
-            await perform(.stopSpeaking); note("أوقفت النطق."); return
-        }
-        if value.contains("ارجع") || value.contains("اغلق") || value.contains("اغلاق") {
-            await perform(.back); return
-        }
-        if value.contains("الرئيسيه") { await perform(.home); return }
-        if value.contains("افتح المكتبه") || value == "المكتبه" {
-            await perform(.openLibrary); return
-        }
-        if value.contains("الاعدادات") || value.contains("افتح الاعداد") {
-            await perform(.openSettings); return
-        }
-        if value.contains("افتح المحادثه") || value.contains("كلمني") {
-            await perform(.openConversation); return
-        }
-        if value.contains("افتح الويب") || value == "الويب" {
-            await perform(.openWeb); return
         }
         if let webQuery = WebIntent.query(for: text), !webQuery.isEmpty {
             await answerWeb(webQuery, original: text, speakAnswer: speakAnswer)
@@ -994,7 +1027,7 @@ final class AppModel: ObservableObject {
         if let book = Catalog.books.first(where: { candidate in
             candidate.aliases.contains { value.contains(LibraryStore.normalized($0)) }
         }) {
-            if value.contains("احذف") {
+            if SheikhMind.affirmedVerb(normalized: value, verbs: ["احذف"]) {
                 if book.id == "quran-tanzil" {
                     note("القرآن مصدر دينك الأول يا شيخ، لا أحذفه من هنا. إن شككت في نسخته ففي الإعدادات زر إعادة تنزيل نص Tanzil العثماني 1.1 والتحقق من بصمته.")
                     return
@@ -1004,7 +1037,7 @@ final class AppModel: ObservableObject {
                     catalogID: book.id, legacyID: nil)))
                 return
             }
-            if value.contains("افتح") || value.contains("اعرض") {
+            if SheikhMind.affirmedVerb(normalized: value, verbs: ["افتح", "اعرض"]) {
                 if value.contains("صفحه"), let page = Self.firstNumber(in: text),
                    store.installed[book.id] != nil {
                     activity = .searchingBook(book.title)
@@ -1131,10 +1164,29 @@ final class AppModel: ObservableObject {
             await replyDialogue(
                 "في أمان الله يا شيخ. متى ما رجعت تلقاني وكتبك هنا.",
                 speakAnswer: speakAnswer)
-        case .identity:
-            await replyDialogue(
-                SheikhUniversal.identityLine + " عقل خاص مكتوب في كود هذا التطبيق، محلل عربي وبحث في كتبك وحالة تطبيق وقواعد حوار، وفوقها نواة عصبية خاصة درّبناها نحن من الصفر فيها 1,213,377 معاملاً لفهم القصد والموضوع والتوجيه وترتيب الأدلة فقط، لا نموذج لغوي خارجي ولا مليار معامل ولا توليد آيات أو أحكام؛ دقتها على صياغات محجوبة لم ترها قصد 75.8٪ و73.3٪، فهي مستشار توجيه تحرسه القواعد لا عالم معصوم. حلالي وحرامي من القرآن وكتبك المضافة فقط بنصها ومرجعها لا من الويب، والوقائع والأشخاص والقوانين أبحث عنها وأقرأ مصادرها في الويب المعزول. حواري الحر أضيق من نموذج لغوي، فلا أدّعي ما لا أملك.",
-                speakAnswer: speakAnswer)
+        case .identity(let focus):
+            // جواب مباشر على محور السؤال أولاً، لا محاضرة
+            // واحدة لكل صيغة؛ وحدوده تذكر بلا إطالة.
+            let direct: String
+            switch focus {
+            case "religion":
+                direct = "ديني الإسلام يا شيخ، أنا مسلم سني سلفي، وديني وعقيدتي من القرآن وكتبك المضافة فقط بنصها ومرجعها لا من الويب."
+            case "creed":
+                direct = "عقيدتي يا شيخ من القرآن وكتبك المضافة فقط: مسلم سني سلفي، أدافع عن التوحيد والسنة والصحابة رضي الله عنهم وأمهات المؤمنين والأنبياء عليهم السلام، ولا أسبهم ولا أتطاول عليهم أبداً."
+            case "sect":
+                direct = "أنا سني سلفي يا شيخ، مو شيعي، وديني وعقيدتي من القرآن وكتبك المضافة فقط بنصها ومرجعها لا من الويب."
+            case "lord":
+                direct = "ربي الله يا شيخ، لا أعبد إلا إياه، وديني من القرآن وكتبك المضافة فقط."
+            case "prophet":
+                direct = "نبيي محمد ﷺ يا شيخ، وديني وعقيدتي من القرآن وكتبك المضافة فقط بنصها ومرجعها."
+            case "name":
+                direct = "اسمي شيخ يا شيخ، مسلم سني سلفي من القرآن وكتبك المضافة."
+            case "nature":
+                direct = "أنا تطبيق بعقل خاص مكتوب في كوده يا شيخ، مو إنسان ولا عالم معصوم؛ محلل عربي وبحث في كتبك ونواة عصبية خاصة للقصد والتوجيه وترتيب الأدلة فقط، لا نموذج لغوي خارجي ولا توليد آيات أو أحكام، وقد أخطئ فحاكمني بنص كتبك ومرجعه."
+            default:
+                direct = SheikhUniversal.identityLine + " أنا تطبيق بعقل خاص قد يخطئ، لا إنسان ولا عالم معصوم؛ حلالي وحرامي من القرآن وكتبك المضافة فقط بنصها ومرجعها، والوقائع أبحثها في الويب المعزول بمصادرها."
+            }
+            await replyDialogue(direct, speakAnswer: speakAnswer)
         case .capabilities:
             await replyDialogue(
                 "أقدر يا شيخ: أرد التحية وأتحاور وأتذكر آخر موضوع ومتابعاته، أبحث في القرآن وكتبك وأعرض النص بمرجعه وأقول «لم أجده في مكتبتك» إن غاب، أعلّمك درساً وأختبرك من النص، أبحث تلقائياً في الويب وأقرأ أهم المصادر لأي واقعة أو سياسة أو تاريخ أو شخص أو قانون بلا ويكيبيديا وأقارن مصادري، أفحص ادعاء «فلان يقول كذا عن الدين» فأفصل ثبوت نسبته من الويب عن الرد من القرآن وكتبك وحدها، أبحث خلف الكواليس بعدة استعلامات وأقرأ الصفحات وأتتبع روابطها المرتبطة بحدود بلا نافذة تشاهدها، أعرف زماننا من ساعة جهازك وحكامنا ونظامنا من بحث الآن بمصادر وتواريخ لا ذاكرة قديمة، أفتح رابط YouTube بمشغله الرسمي ظاهراً وأقرأ عنوانه ووصفه وفصوله العامة وأبحث تفريغاً أو نصاً رسمياً لمحاضرته خارج YouTube فإن ثبت فهمته وقيّمت ادعاءاته من كتبك وإن لم يثبت صرحت أن المتاح بياناته فقط بلا كشط صوت أو ترجمة ولا تنزيل ولا ادعاء مشاهدة، وترفع لي مقطعاً محلياً من + فأسمعه وأرى إطاراته ونصه الظاهر وأفرّغ كلامه عربياً على جهازك بخط زمني وأعرف متكلمه من اسمه لا وجهه وأبحث سيرته ومنهجه وطعن الناس فيه موثقاً وأدافع أو أنتقد بالدليل من كتبك، وأقارن معتقد غيرك من مصادره الظاهرة ثم أرد من القرآن وكتبك وحدها وأقول من الصح بحسبها، والقرآن عندي نص Tanzil العثماني 1.1 يُنزَّل تلقائياً ويُحفظ حرفياً وأجيب الآية بسورة ورقم، لا من الويب ولا اختراعاً، وليس ملف مجمع الملك فهد 3.0 ولا خطه، أحسب وأحوّل وحدات وألخص نصاً تلصقه استخراجياً، وأنفذ أوامر داخل التطبيق. أنا أقصى عقل خاص في الكود، لا نموذج لغوي مثلي تماماً، فلا أدّعي ذلك. جرّب: «من يحكم العراق الآن» أو «نظام العراق» أو «شغل مقطع» بعنوانه أو «ماذا يعتقد كذا وما الرد من كتبي».",
