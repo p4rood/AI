@@ -308,7 +308,7 @@ private struct SettingsView: View {
         if let reason = book.blockedReason { return reason }
         if let status = model.store.status[book.id] { return status }
         if let info = model.store.installed[book.id] {
-            return "مثبت محلياً: \(info.chunkCount) مقطعاً. نص رقمي مؤقت غير مدقق."
+            return "مثبت محلياً: \(SheikhEntityPolicy.counted(info.chunkCount, one: "مقطع واحد", two: "مقطعان", few: "مقاطع", many: "مقطعاً", hundred: "مقطع")). نص رقمي مؤقت غير مدقق."
         }
         if model.store.explicitlyDeleted.contains(book.id) {
             return "حذفته بطلبك؛ لن يعود تلقائياً، وتنزيل يدوي صريح يعيده."
@@ -692,7 +692,7 @@ private struct ConversationView: View {
             SheikhTextField(model: model, placeholder: "مراسلة",
                             text: $input, vertical: true, pill: true,
                             onSearchBooks: send,
-                            onSubmit: send, sendDisabled: model.isAnswering)
+                            onSubmit: send, sendDisabled: false)
                 .padding(.top, 6)
                 .padding(.bottom, model.activeKeyboardID == nil ? 14 : 0)
         }
@@ -891,7 +891,8 @@ private struct ConversationView: View {
 
     private func send() {
         let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, !model.isAnswering else { return }
+        // سؤال جديد أثناء جواب جارٍ يفوز بجيل الطلب في Control.
+        guard !text.isEmpty else { return }
         input = ""
         model.activeKeyboardID = nil
         Task { await model.handle(text) }

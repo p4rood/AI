@@ -57,11 +57,11 @@ enum SheikhActivity: Equatable {
         switch self {
         case .preparingCall: return "أجهّز المكالمة…"
         case .listening: return "أستمع إليك يا شيخ…"
-        case .thinking: return "أفكر في قصدك…"
+        case .thinking: return "أفهم سؤالك الحالي…"
         case .searchingBook(let title): return "أبحث في \(title)…"
         case .searchingWeb: return "أبحث في الويب…"
         case .readingSources: return "أقرأ المصادر…"
-        case .verifying: return "أتحقق من الدليل ومراجعه…"
+        case .verifying: return "أفحص صلة الدليل بسؤالك وأتحقق من مراجعته…"
         case .executing(let what): return what
         case .speaking: return "أتكلم…"
         }
@@ -131,6 +131,88 @@ struct ChatMessage: Identifiable {
     }
 }
 
+
+// request-gate-begin
+/// جيل الطلب: كل handle جديد يأخذ معرّفاً متزايداً يسري في
+/// مهمته كلها (TaskLocal يرثه الأبناء وTaskGroup، ولا يتسرب
+/// لمهمة أخرى). نتيجة جيل قديم لا تُعرض ولا تُنطق ولا تمس
+/// حالة الجديد أو سياقه، والجديد يفوز دائماً. غياب المعرّف
+/// عمل واجهة أو فيديو محلي خارج طلب، لا طلب قديم.
+enum SheikhRequestGate {
+    @TaskLocal static var id: Int?
+
+    /// متابعة صريحة عارية فقط: علامة متابعة، وبقية الكلمات
+    /// حشو مخاطبة أو حكم عام بلا موضوع مسمى. «ليش حرام» و
+    /// «كمل» متابعتان، و«ليش الربا حرام» و«شنو حكم اللحية»
+    /// موضوعان صريحان لا يرثان شيئاً من السابق.
+    static func isExplicitFollowUp(words: [String]) -> Bool {
+        let markers: Set<String> = [
+            "ليش", "لماذا", "كمل", "اكمل", "واصل", "وبعدين",
+            "بعدين", "زدني", "الدليل", "دليل", "السبب", "اكثر",
+            "يعني", "وضح", "وضحلي", "وبعد",
+        ]
+        let allowed: Set<String> = markers.union([
+            "شنو", "ما", "هل", "يا", "شيخ", "طيب", "زين", "هسه",
+            "حرام", "حلال", "يجوز", "حكم", "حكمه", "حكمها",
+            "صحيح", "هيج", "هيك", "لو", "او", "اشرح", "هات",
+            "جيب", "جيبلي", "كلامك", "قصدك", "ثم", "اي", "عود",
+            "هو", "هي", "هذا", "هاي", "بالضبط", "تفصيل",
+        ])
+        return !words.isEmpty
+            && words.contains(where: { markers.contains($0) })
+            && words.allSatisfy { allowed.contains($0) }
+    }
+
+    /// اختيار توضيح معلق عارٍ فقط كما طلبه السؤال («من
+    /// الكتب/ناقشني/من الويب»). احتواء جزئي كان يجعل «حكم
+    /// الربا» اختيار كتب فيجيب عن الموضوع المعلق السابق،
+    /// و«انت» اختيار ويب لأنها تحمل «نت». أي محتوى مسمى
+    /// كلام جديد لا اختيار.
+    static func clarificationChoice(words: [String]) -> String? {
+        let filler: Set<String> = [
+            "من", "يا", "شيخ", "طيب", "زين", "هسه", "اريد",
+            "اريده", "جيب", "هات", "اي", "بالضبط", "عنها",
+            "عنه", "بيها", "بيه", "ابحث", "في", "جيبها",
+            "جيبه", "قل",
+        ]
+        let choices: [(String, Set<String>)] = [
+            ("books", ["الكتب", "كتب", "كتبي", "كتبك", "حكم",
+                       "حكمها", "حكمه", "دليل", "الدليل",
+                       "دليلها", "دليله", "ودليلها", "ودليله"]),
+            ("discussion", ["ناقشني", "نتناقش", "نتكلم", "نقاش",
+                            "ناقش", "نتحاور"]),
+            ("web", ["الويب", "ويب", "النت", "نت", "الانترنت",
+                     "معلومه", "معلومات", "المعلومات"]),
+        ]
+        guard !words.isEmpty else { return nil }
+        for (name, markers) in choices
+        where words.contains(where: { markers.contains($0) })
+            && words.allSatisfy({
+                markers.contains($0) || filler.contains($0)
+            }) {
+            return name
+        }
+        return nil
+    }
+
+    /// سؤال جديد صريح لا جواب اختبار معلق: علامة استفهام أو
+    /// أداة سؤال كلمة كاملة. كان الاختبار المعلق يبتلع «كيف
+    /// أتوضأ» و«هل يجوز كذا» فيصححهما جواباً عن سؤال سابق.
+    static func isNewQuestion(words: [String],
+                              original: String) -> Bool {
+        if original.contains("؟") || original.contains("?") {
+            return true
+        }
+        let ask: Set<String> = [
+            "كيف", "شلون", "متي", "هل", "ماذا", "اين", "وين",
+            "كم", "شكد", "منو", "شنو", "ليش", "لماذا",
+        ]
+        return words.contains(where: { ask.contains($0) })
+            || words.first == "ما" || words.first == "من"
+    }
+}
+// request-gate-end
+
 @MainActor
 final class AppModel: ObservableObject {
     let store = LibraryStore()
@@ -181,10 +263,28 @@ final class AppModel: ObservableObject {
     @Published private(set) var lastResults: [DisplayPassage] = []
     /// سياق الحوار: آخر موضوع وطبيعته، وموضوع نقاش جارٍ، وسؤال
     /// توضيح معلق ينتظر اختيار المستخدم (كتب/نقاش/ويب).
-    private(set) var lastTopic: String?
-    private(set) var lastTopicReligious = false
-    private(set) var discussionTopic: String?
-    private(set) var pendingClarification: String?
+    // سياق غير منشور: كتابة جيل قديم ترجع لقيمتها قبلها في
+    // didSet، فلا يلوث طلب بطيء سابق موضوع الطلب الجديد أو
+    // ذاكرته. خصائص @Published لها بوابات صريحة أدناه، لأن
+    // الإرجاع في didSet لخاصية مغلفة يعيد استدعاءه بلا نهاية.
+    private(set) var lastTopic: String? {
+        didSet { if !maySetRequestState { lastTopic = oldValue } }
+    }
+    private(set) var lastTopicReligious = false {
+        didSet {
+            if !maySetRequestState { lastTopicReligious = oldValue }
+        }
+    }
+    private(set) var discussionTopic: String? {
+        didSet {
+            if !maySetRequestState { discussionTopic = oldValue }
+        }
+    }
+    private(set) var pendingClarification: String? {
+        didSet {
+            if !maySetRequestState { pendingClarification = oldValue }
+        }
+    }
     /// ذاكرة عقل متعددة الأدوار محفوظة على الجهاز وحده.
     private(set) var memory: SheikhMemory = {
         if let data = UserDefaults.standard.data(forKey: "sheikhMemory.v1"),
@@ -192,9 +292,60 @@ final class AppModel: ObservableObject {
             return saved
         }
         return SheikhMemory()
-    }()
+    }() {
+        didSet { if !maySetRequestState { memory = oldValue } }
+    }
     private var pendingQuiz: (topic: String, passageID: String,
-                              keywords: [String], level: Int)?
+                              keywords: [String], level: Int)? {
+        didSet { if !maySetRequestState { pendingQuiz = oldValue } }
+    }
+
+    // MARK: جيل الطلب الحالي وبواباته المركزية
+
+    /// معرّف متزايد لكل handle، ولقطة سؤاله، والجيل الجاري.
+    private var currentRequestID = 0
+    private var inFlightRequestID: Int?
+    private(set) var currentQuestion: String?
+    /// مهمة الطلب الحالي، أو عمل خارج طلب (واجهة/فيديو).
+    var requestIsCurrent: Bool {
+        SheikhRequestGate.id.map { $0 == currentRequestID } ?? true
+    }
+    /// من يمس حالة الطلب وسياقه: الجيل الحالي وحده، أو عمل
+    /// خارج طلب ولا طلب جارياً؛ فلا يطفئ فيديو أو بحث واجهة
+    /// مؤشر سؤال جارٍ ولا يكتب فوق سياقه.
+    private var maySetRequestState: Bool {
+        if let id = SheikhRequestGate.id {
+            return id == currentRequestID
+        }
+        return inFlightRequestID == nil
+    }
+    @discardableResult
+    private func appendIfCurrent(_ message: ChatMessage) -> Bool {
+        guard requestIsCurrent else { return false }
+        messages.append(message)
+        return true
+    }
+    private func speakIfCurrent(_ text: String) async {
+        guard requestIsCurrent else { return }
+        await voice.speakAndWait(text)
+    }
+    private func setActivityIfCurrent(_ value: SheikhActivity?) {
+        if maySetRequestState { activity = value }
+    }
+    private func setAnsweringIfCurrent(_ value: Bool) {
+        if maySetRequestState { isAnswering = value }
+    }
+    private func setLastResultsIfCurrent(
+        _ value: [DisplayPassage]
+    ) {
+        if maySetRequestState { lastResults = value }
+    }
+    /// defer كل مسار جواب: القديم لا يطفئ مؤشر الجديد.
+    private func clearAnswerStateIfCurrent() {
+        guard maySetRequestState else { return }
+        isAnswering = false
+        activity = nil
+    }
     func saveMemory() {
         if let data = try? JSONEncoder().encode(memory) {
             UserDefaults.standard.set(data, forKey: "sheikhMemory.v1")
@@ -415,28 +566,31 @@ final class AppModel: ObservableObject {
     }
 
     func perform(_ action: AppAction) async {
+        // فعل جيل قديم لا ينقل الشاشة ولا يفتح مستورداً فوق
+        // سؤال أحدث؛ أفعال الواجهة بلا جيل تمر كما هي.
+        guard requestIsCurrent else { return }
         // مؤشر التنفيذ للفعل المعلن نفسه؛ البحث والنطق لهما مراحلهما.
         switch action {
-        case .home: activity = .executing("أنفذ: أفتح الرئيسية…")
-        case .openLibrary: activity = .executing("أنفذ: أفتح المكتبة…")
-        case .openSettings: activity = .executing("أنفذ: أفتح الإعدادات…")
-        case .openConversation: activity = .executing("أنفذ: أفتح المحادثة…")
-        case .openWeb: activity = .executing("أنفذ: أفتح الويب للوقائع…")
+        case .home: setActivityIfCurrent(.executing("أنفذ: أفتح الرئيسية…"))
+        case .openLibrary: setActivityIfCurrent(.executing("أنفذ: أفتح المكتبة…"))
+        case .openSettings: setActivityIfCurrent(.executing("أنفذ: أفتح الإعدادات…"))
+        case .openConversation: setActivityIfCurrent(.executing("أنفذ: أفتح المحادثة…"))
+        case .openWeb: setActivityIfCurrent(.executing("أنفذ: أفتح الويب للوقائع…"))
         case .openCatalogBook(_), .openLegacyBook(_):
-            activity = .executing("أنفذ: أفتح الكتاب…")
-        case .openPassage: activity = .executing("أنفذ: أفتح المقطع…")
-        case .back: activity = .executing("أنفذ: أرجع…")
+            setActivityIfCurrent(.executing("أنفذ: أفتح الكتاب…"))
+        case .openPassage: setActivityIfCurrent(.executing("أنفذ: أفتح المقطع…"))
+        case .back: setActivityIfCurrent(.executing("أنفذ: أرجع…"))
         case .search(_, _), .speak(_): break
-        case .stopSpeaking: activity = .executing("أنفذ: أوقف النطق…")
-        case .requestImport: activity = .executing("أنفذ: أجهّز إضافة PDF…")
-        case .requestVideoPhotos: activity = .executing("أنفذ: أجهّز اختيار فيديو من الصور…")
-        case .requestVideoFiles: activity = .executing("أنفذ: أجهّز اختيار فيديو من الملفات…")
-        case .requestDelete: activity = .executing("أنفذ: أجهّز تأكيد الحذف…")
+        case .stopSpeaking: setActivityIfCurrent(.executing("أنفذ: أوقف النطق…"))
+        case .requestImport: setActivityIfCurrent(.executing("أنفذ: أجهّز إضافة PDF…"))
+        case .requestVideoPhotos: setActivityIfCurrent(.executing("أنفذ: أجهّز اختيار فيديو من الصور…"))
+        case .requestVideoFiles: setActivityIfCurrent(.executing("أنفذ: أجهّز اختيار فيديو من الملفات…"))
+        case .requestDelete: setActivityIfCurrent(.executing("أنفذ: أجهّز تأكيد الحذف…"))
         }
         defer {
             switch action {
             case .search(_, _): break // answer تمسح مرحلتها بنفسها
-            default: activity = nil
+            default: setActivityIfCurrent(nil)
             }
         }
         switch action {
@@ -451,7 +605,7 @@ final class AppModel: ObservableObject {
         case .openPassage(let passage): path.append(.passage(passage))
         case .back: if !path.isEmpty { path.removeLast() }
         case .search(let query, let speakAnswer): await answer(query, speakAnswer: speakAnswer)
-        case .speak(let text): await voice.speakAndWait(text)
+        case .speak(let text): await speakIfCurrent(text)
         case .stopSpeaking: voice.stopSpeaking()
         case .requestImport(let category):
             importCategory = category
@@ -487,6 +641,14 @@ final class AppModel: ObservableObject {
     /// محادثة جديدة من الزر أعلى اليمين: تمسح الرسائل والموضوع
     /// الجاري فقط، لا الكتب ولا التفضيلات المحفوظة بأمره.
     func newConversation() {
+        // جيل جديد: جواب جارٍ من المحادثة الممسوحة لا يظهر
+        // ولا ينطق ولا يكتب سياقه في المحادثة الجديدة.
+        currentRequestID += 1
+        inFlightRequestID = nil
+        currentQuestion = nil
+        voice.stopSpeaking()
+        setAnsweringIfCurrent(false)
+        setActivityIfCurrent(nil)
         messages = [ChatMessage(isUser: false, text:
             "وعليكم السلام يا شيخ، حياك الله. اسألني من كتبك، أو عن أي شخصية أو واقعة فأبحث لك بمصادر.")]
         lastTopic = nil
@@ -494,7 +656,7 @@ final class AppModel: ObservableObject {
         discussionTopic = nil
         pendingClarification = nil
         pendingQuiz = nil
-        lastResults = []
+        setLastResultsIfCurrent([])
         lastVideo = nil
         UserDefaults.standard.removeObject(forKey: "sheikhVideo.v1")
         playingVideoID = nil
@@ -509,17 +671,44 @@ final class AppModel: ObservableObject {
     func handle(_ raw: String, speakAnswer: Bool = false) async {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
-        lastInteraction = Date()
-        neural.noteInteraction()
-        activity = .thinking
-        defer { activity = nil }
-        messages.append(ChatMessage(isUser: true, text: text))
-        memory.recordUser(text)
-        saveMemory()
-        await route(text, speakAnswer: speakAnswer)
+        // طلب جديد يفوز دائماً: جيل متزايد ولقطة سؤال حالي،
+        // ونطق السابق يقف، وكل عرض أو نطق أو حالة أو سياق من
+        // جيل قديم تحجبه البوابات المركزية مهما تأخر بحثه.
+        // isAnswering من أول الطلب لا من عمق مسار الجواب، فلا
+        // نافذة تصنيف يبدو فيها خاملاً وهو يعمل.
+        currentRequestID += 1
+        let requestID = currentRequestID
+        inFlightRequestID = requestID
+        currentQuestion = text
+        voice.stopSpeaking()
+        await SheikhRequestGate.$id.withValue(requestID) {
+            lastInteraction = Date()
+            neural.noteInteraction()
+            setAnsweringIfCurrent(true)
+            setActivityIfCurrent(.thinking)
+            defer {
+                clearAnswerStateIfCurrent()
+                if inFlightRequestID == requestID {
+                    inFlightRequestID = nil
+                }
+            }
+            appendIfCurrent(ChatMessage(isUser: true, text: text))
+            memory.recordUser(text)
+            saveMemory()
+            // تنازل واحد لترسم الواجهة رسالته ومرحلة الفهم قبل
+            // تصنيف متزامن قد لا يعلّق أصلاً؛ لا تأخير مصطنع.
+            await Task.yield()
+            guard requestIsCurrent else { return }
+            await route(text, speakAnswer: speakAnswer)
+        }
     }
 
     private func route(_ text: String, speakAnswer: Bool) async {
+        guard requestIsCurrent else { return }
+        // كل جزء مركب أو متابعة يبدأ بمرحلة فهم ظاهرة، فلا
+        // يخلو المؤشر بين جزأين بعد أن مسحته نهاية الأول.
+        setAnsweringIfCurrent(true)
+        setActivityIfCurrent(.thinking)
         let rawValue = LibraryStore.normalized(text)
         let corrected = SheikhMind.corrected(rawValue)
         let value = corrected.text
@@ -619,7 +808,7 @@ final class AppModel: ObservableObject {
                || SheikhDialogue.words(value).count > 4 {
             let earlyParts = SheikhMind.splitCompound(original: text)
             if earlyParts.count >= 2 {
-                note("سؤالك مركّب يا شيخ، فككته إلى \(earlyParts.count) أجزاء وأعالجها واحداً واحداً: " + earlyParts.enumerated().map { "\($0.offset + 1). \($0.element)" }.joined(separator: " | "))
+                note("سؤالك مركّب يا شيخ، فككته إلى \(SheikhEntityPolicy.counted(earlyParts.count, one: "جزء واحد", two: "جزأين", few: "أجزاء", many: "جزءاً", hundred: "جزء")) وأعالجها واحداً واحداً: " + earlyParts.enumerated().map { "\($0.offset + 1). \($0.element)" }.joined(separator: " | "))
                 for part in earlyParts {
                     await route(part, speakAnswer: speakAnswer)
                 }
@@ -775,6 +964,13 @@ final class AppModel: ObservableObject {
             await answerExactPhrase(phrase, speakAnswer: speakAnswer)
             return
         }
+        // وصف فعل شخص وسؤال حكمه: من الكتب وحدها قبل مسار
+        // دين الشخص من الويب، فالوصف كما قاله المستخدم لا
+        // يحتاج بحثاً عن هويته، والحكم بلفظ السجل وقيوده.
+        if SheikhDirectAnswer.describedIncident(text) != nil {
+            await answer(text, speakAnswer: speakAnswer)
+            return
+        }
         if let person = SheikhEntityPolicy.personReligionName(text) {
             await answerBelief(person, original: text,
                                speakAnswer: speakAnswer, isPerson: true)
@@ -789,6 +985,9 @@ final class AppModel: ObservableObject {
                                      speakAnswer: speakAnswer) {
             return
         }
+        // قد يعلّق فحص المقطع ويأتي سؤال أحدث: القديم لا يكمل
+        // تصنيفاً ولا يمس حالة أو سياقاً بعده.
+        guard requestIsCurrent else { return }
 
         // أحاديث آخر الزمان: نصوصها من كتبه المحملة بمعرفات
         // ومراجع، وأحداث الويب بمصادر وتواريخ في ذاكرة خارجية
@@ -878,6 +1077,13 @@ final class AppModel: ObservableObject {
             return
         }
 
+        // سؤال جديد صريح يلغي الاختبار المعلق ولا يُصحح جواباً
+        // عنه؛ جواب الاختبار وحده بلا أداة سؤال يبقى له.
+        if pendingQuiz != nil,
+           SheikhRequestGate.isNewQuestion(
+               words: SheikhDialogue.words(value), original: text) {
+            pendingQuiz = nil
+        }
         // جواب اختبار تكيفي معلق: يصحح بمطابقة كلمات النص وحده.
         if let quiz = pendingQuiz,
            !value.contains("افتح"), !value.contains("ارجع"),
@@ -910,7 +1116,7 @@ final class AppModel: ObservableObject {
             }
             saveMemory()
             if speakAnswer {
-                await voice.speakAndWait(
+                await speakIfCurrent(
                     messages.last(where: { !$0.isUser })?.text ?? "")
             }
             return
@@ -918,9 +1124,10 @@ final class AppModel: ObservableObject {
 
         // اختيار معلق من سؤال توضيح سابق.
         if let pending = pendingClarification {
-            let words = SheikhDialogue.words(value)
-            if words.count <= 4 {
-                if value.contains("كتب") || value.contains("حكم") || value.contains("دليل") {
+            let choice = SheikhRequestGate.clarificationChoice(
+                words: SheikhDialogue.words(value))
+            if let choice {
+                if choice == "books" {
                     pendingClarification = nil
                     neural.learnCorrection(
                         text: pending, intent: .religious,
@@ -930,13 +1137,13 @@ final class AppModel: ObservableObject {
                             lastTopicReligious: lastTopicReligious).topic)
                     await answer(pending, speakAnswer: speakAnswer); return
                 }
-                if value.contains("ناقش") || value.contains("نتناقش") || value.contains("نتكلم") {
+                if choice == "discussion" {
                     pendingClarification = nil
                     neural.learnCorrection(
                         text: pending, intent: .discussion, topic: .general)
                     await startDiscussion(topic: pending, speakAnswer: speakAnswer); return
                 }
-                if value.contains("ويب") || value.contains("معلوم") || value.contains("نت") {
+                if choice == "web" {
                     pendingClarification = nil
                     neural.learnCorrection(
                         text: pending, intent: .fact, topic: .personFact)
@@ -950,7 +1157,7 @@ final class AppModel: ObservableObject {
         // سؤال مركّب: خطة معلنة ثم كل جزء بمساره الصحيح.
         let parts = SheikhMind.splitCompound(original: text)
         if parts.count >= 2 {
-            note("سؤالك مركّب يا شيخ، فككته إلى \(parts.count) أجزاء وأعالجها واحداً واحداً: " + parts.enumerated().map { "\($0.offset + 1). \($0.element)" }.joined(separator: " | "))
+            note("سؤالك مركّب يا شيخ، فككته إلى \(SheikhEntityPolicy.counted(parts.count, one: "جزء واحد", two: "جزأين", few: "أجزاء", many: "جزءاً", hundred: "جزء")) وأعالجها واحداً واحداً: " + parts.enumerated().map { "\($0.offset + 1). \($0.element)" }.joined(separator: " | "))
             for part in parts {
                 await route(part, speakAnswer: speakAnswer)
             }
@@ -1051,7 +1258,15 @@ final class AppModel: ObservableObject {
                 return
             case .followUp
                 where prediction.intentConfidence >= 0.65
-                    && wordCount <= 9 && memory.topic != nil:
+                    && wordCount <= 9 && memory.topic != nil
+                    // ثقة النواة وحدها كانت تلصق الموضوع السابق
+                    // بأي سؤال قصير جديد؛ الوراثة لمتابعة صريحة
+                    // عارية أو ضمير مربوط في Brain وحدهما.
+                    && (SheikhRequestGate.isExplicitFollowUp(
+                            words: SheikhDialogue.words(value))
+                        || SheikhMind.resolvedFollowUp(
+                            normalized: value, original: text,
+                            memory: memory) != nil):
                 let resolved = (memory.topic ?? "") + " " + text
                 if lastTopicReligious {
                     await answer(resolved, speakAnswer: speakAnswer)
@@ -1101,7 +1316,7 @@ final class AppModel: ObservableObject {
         if let command = SheikhMind.appCommand(normalized: value) {
             switch command {
             case "undoHide":
-                activity = .executing("أنفذ: أتراجع عن الإخفاء…")
+                setActivityIfCurrent(.executing("أنفذ: أتراجع عن الإخفاء…"))
                 undoHide()
             case "hidePage":
                 if let passage = currentPassage {
@@ -1151,7 +1366,7 @@ final class AppModel: ObservableObject {
             if SheikhMind.affirmedVerb(normalized: value, verbs: ["افتح", "اعرض"]) {
                 if value.contains("صفحه"), let page = Self.firstNumber(in: text),
                    store.installed[book.id] != nil {
-                    activity = .searchingBook(book.title)
+                    setActivityIfCurrent(.searchingBook(book.title))
                     if let chunk = await store.chunk(bookID: book.id, digitalPage: page) {
                         await perform(.openPassage(DisplayPassage(
                             id: chunk.id, bookID: book.id, bookTitle: book.title,
@@ -1225,7 +1440,7 @@ final class AppModel: ObservableObject {
 
     private func replyDialogue(_ text: String, speakAnswer: Bool) async {
         note(text)
-        if speakAnswer { await voice.speakAndWait(text) }
+        if speakAnswer { await speakIfCurrent(text) }
     }
 
     private func startDiscussion(topic: String?, speakAnswer: Bool) async {
@@ -1409,12 +1624,12 @@ final class AppModel: ObservableObject {
         case .followUpMore:
             if lastResults.count > 1 {
                 let next = lastResults[1]
-                messages.append(ChatMessage(
+                appendIfCurrent(ChatMessage(
                     isUser: false,
                     text: "زدتك من كتبك يا شيخ، مقطع آخر في الموضوع نفسه بنصه ومرجعه. وقل «درس» أعلّمك منه أو «اختبرني» أختبرك.",
                     passages: [next]))
                 if speakAnswer {
-                    await voice.speakAndWait(
+                    await speakIfCurrent(
                         "\(next.bookTitle). \(next.locator). \(String(next.text.prefix(800)))")
                 }
             } else if let topic = discussionTopic ?? lastTopic {
@@ -1458,7 +1673,8 @@ final class AppModel: ObservableObject {
     }
 
     private func note(_ text: String) {
-        messages.append(ChatMessage(isUser: false, text: text))
+        guard appendIfCurrent(
+            ChatMessage(isUser: false, text: text)) else { return }
         memory.recordAssistant(text)
         saveMemory()
     }
@@ -1483,30 +1699,38 @@ final class AppModel: ObservableObject {
             outcome.failures.append("بحث هذا الكيان ممنوع بأمرك")
             return outcome
         }
-        activity = .searchingWeb
-        defer { activity = nil }
+        setActivityIfCurrent(.searchingWeb)
+        defer { setActivityIfCurrent(nil) }
         return await external.search(
             query, deep: deep, variants: variants,
             includeDomains: includeDomains,
             excludeDomains: excludeDomains, onPhase: { [weak self] phase in
-            self?.activity = phase == .reading ? .readingSources : .searchingWeb
+            self?.setActivityIfCurrent(phase == .reading ? .readingSources : .searchingWeb)
         })
     }
 
     /// ويب معزول للوقائع: مصادره ظاهرة ولا تصير دليلاً دينياً أبداً.
     /// إن حمل السؤال حكماً دينياً بُحث في الكتب أيضاً وبقي الحكم منها.
     private func answerWeb(_ query: String, original: String, speakAnswer: Bool) async {
+        guard requestIsCurrent else { return }
         lastTopic = query
         lastTopicReligious = WebIntent.hasReligiousGuard(
             LibraryStore.normalized(original))
-        isAnswering = true
-        defer { isAnswering = false; activity = nil }
+        setAnsweringIfCurrent(true)
+        defer { clearAnswerStateIfCurrent() }
         if !webSearchEnabled {
             note("بحث الويب متوقف بأمرك يا شيخ، فلا Tavily إطلاقاً. أبحث في كتبك المحلية:")
             await answer(original, speakAnswer: speakAnswer)
             return
         }
+        // نافذة ظاهرة كما طلب: شاشة الويب أولاً، ثم بحث Tavily
+        // الرسمي، ثم فتح مصادره العامة فيها واستخراجها DOM/OCR.
+        // الجواب يبقى في المحادثة خلفها، والصوت لا ينقله عن مكالمته.
+        if !speakAnswer { await perform(.openWeb) }
         let outcome = await searchExternal(query, deep: true)
+        if requestIsCurrent, !outcome.records.isEmpty, !speakAnswer {
+            external.openResultsInBrowser(outcome.records, query: query)
+        }
         // فشل الويب أو فراغه لا يحجب الجواب المحلي أبداً:
         // تنبيه قصير ثم بحث الكتب نفسه باقتباس ومرجع أو «لم أجده».
         if outcome.records.isEmpty {
@@ -1522,11 +1746,11 @@ final class AppModel: ObservableObject {
         if religious {
             passages = await store.search(original, category: .trusted,
                                           onBook: { [weak self] title in
-                                              self?.activity = .searchingBook(title)
+                                              self?.setActivityIfCurrent(.searchingBook(title))
                                           })
-            lastResults = passages
+            setLastResultsIfCurrent(passages)
         }
-        activity = .verifying
+        setActivityIfCurrent(.verifying)
         // الجواب المباشر أولاً من أقوى مصدر مقروء، لا مقدمات.
         // الفشل يظهر صراحة: شبكة أو سقف استعمال، لا «لا أعرف».
         var lines: [String] = []
@@ -1569,14 +1793,14 @@ final class AppModel: ObservableObject {
                         sources: outcome.records.map {
                             "\($0.title) — \($0.urlString)" })
         saveMemory()
-        messages.append(ChatMessage(isUser: false, text: lines.joined(separator: "\n"),
+        appendIfCurrent(ChatMessage(isUser: false, text: lines.joined(separator: "\n"),
                                     passages: passages,
                                     externalRecords: outcome.records))
         memory.recordAssistant(lines.joined(separator: "\n"))
         saveMemory()
         if speakAnswer {
             // ينطق الجواب المباشر أولاً كما ظهر، لا قراءة مصادر.
-            await voice.speakAndWait(
+            await speakIfCurrent(
                 String((lines.first ?? "").prefix(700)))
         }
     }
@@ -1590,9 +1814,9 @@ final class AppModel: ObservableObject {
                                     speakAnswer: Bool) async {
         lastTopic = original
         lastTopicReligious = true
-        isAnswering = true
-        defer { isAnswering = false; activity = nil }
-        activity = .searchingBook("القرآن الكريم — Tanzil العثماني 1.1")
+        setAnsweringIfCurrent(true)
+        defer { clearAnswerStateIfCurrent() }
+        setActivityIfCurrent(.searchingBook("القرآن الكريم — Tanzil العثماني 1.1"))
         await quran.ensureLoaded()
 
         // سورة وآية محددتان: «سورة البقرة آية 255» أو «2:255».
@@ -1615,9 +1839,9 @@ final class AppModel: ObservableObject {
             let found = await store.search(
                 original, category: .trusted,
                 onBook: { [weak self] title in
-                    self?.activity = .searchingBook(title)
+                    self?.setActivityIfCurrent(.searchingBook(title))
                 })
-            activity = .verifying
+            setActivityIfCurrent(.verifying)
             let ranked = SheikhMind.selfCheck(
                 SheikhMind.rank(found, query: original, cap: 5).ranked)
             passages = ranked.map { $0.passage }
@@ -1632,22 +1856,22 @@ final class AppModel: ObservableObject {
                     : "وهذا ما في كتبك المحملة مما يتصل بموضوعك، بنصه الحرفي ومرجعه المرفقين، وهو من الكتاب لا ادعاء أنه نص الآية:")
             }
         }
-        lastResults = passages
+        setLastResultsIfCurrent(passages)
         memory.remember(topic: original,
                         sources: passages.map {
                             "\($0.bookTitle) — \($0.locator)" })
         saveMemory()
-        messages.append(ChatMessage(
+        appendIfCurrent(ChatMessage(
             isUser: false, text: lines.joined(separator: "\n"),
             passages: passages))
         memory.recordAssistant(lines.joined(separator: "\n"))
         saveMemory()
         if speakAnswer {
             if let first = passages.first {
-                await voice.speakAndWait(
+                await speakIfCurrent(
                     "\(first.bookTitle). \(first.locator). \(String(first.text.prefix(800)))")
             } else {
-                await voice.speakAndWait(
+                await speakIfCurrent(
                     String(lines.joined(separator: " ").prefix(700)))
             }
         }
@@ -1678,8 +1902,8 @@ final class AppModel: ObservableObject {
     private func answerYouTube(_ request: SheikhYouTube.Request,
                                original: String,
                                speakAnswer: Bool) async {
-        isAnswering = true
-        defer { isAnswering = false; activity = nil }
+        setAnsweringIfCurrent(true)
+        defer { clearAnswerStateIfCurrent() }
         let linkedID = SheikhYouTube.videoID(from: original)
         var records: [ExternalRecord] = []
         var failures: [String] = []
@@ -1706,7 +1930,7 @@ final class AppModel: ObservableObject {
         let chosen = records.first {
             SheikhYouTube.videoID(from: $0.urlString) == videoID
         } ?? records.first
-        if let videoID {
+        if let videoID, requestIsCurrent {
             playingVideoID = videoID
             playingVideoTitle = chosen?.title
         }
@@ -1792,9 +2016,9 @@ final class AppModel: ObservableObject {
                     let found = await store.search(
                         chosen.title, category: .trusted,
                         onBook: { [weak self] title in
-                            self?.activity = .searchingBook(title)
+                            self?.setActivityIfCurrent(.searchingBook(title))
                         })
-                    activity = .verifying
+                    setActivityIfCurrent(.verifying)
                     let ranked = SheikhMind.selfCheck(
                         SheikhMind.rank(found, query: chosen.title,
                                         cap: 3).ranked)
@@ -1819,7 +2043,7 @@ final class AppModel: ObservableObject {
             externalTexts: allRecords.map {
                 $0.title + " " + $0.snippet
             })
-        messages.append(ChatMessage(
+        appendIfCurrent(ChatMessage(
             isUser: false, text: reviewed.text,
             passages: Array(passages.prefix(2)),
             morePassages: Array(passages.dropFirst(2)),
@@ -1827,7 +2051,7 @@ final class AppModel: ObservableObject {
         memory.recordAssistant(reviewed.text)
         saveMemory()
         if speakAnswer {
-            await voice.speakAndWait(
+            await speakIfCurrent(
                 String(reviewed.text.prefix(800)))
         }
     }
@@ -1835,6 +2059,7 @@ final class AppModel: ObservableObject {
     // MARK: فيديو محلي ومتكلمه وطعن الناس فيه وآخر الزمان
 
     private func saveVideoContext(_ context: SheikhVideoContext) {
+        guard requestIsCurrent else { return }
         lastVideo = context
         if let data = try? JSONEncoder().encode(context) {
             UserDefaults.standard.set(data, forKey: "sheikhVideo.v1")
@@ -1859,20 +2084,20 @@ final class AppModel: ObservableObject {
             try? FileManager.default.removeItem(at: url)
             return
         }
-        messages.append(ChatMessage(
+        appendIfCurrent(ChatMessage(
             isUser: true,
             text: "رفعت مقطعاً محلياً: \(url.lastPathComponent)"))
         videoProgress = 0
         videoStatus = "أبدأ تحليل المقطع على جهازك…"
-        isAnswering = true
+        setAnsweringIfCurrent(true)
         videoTask = Task { @MainActor [weak self] in
             guard let self else { return }
             defer {
                 self.videoTask = nil
                 self.videoProgress = nil
                 self.videoStatus = nil
-                self.isAnswering = false
-                self.activity = nil
+                self.setAnsweringIfCurrent(false)
+                self.setActivityIfCurrent(nil)
                 try? FileManager.default.removeItem(at: url)
             }
             do {
@@ -1880,7 +2105,7 @@ final class AppModel: ObservableObject {
                     url: url) { [weak self] fraction, label in
                     self?.videoProgress = fraction
                     self?.videoStatus = label
-                    self?.activity = .executing(label)
+                    self?.setActivityIfCurrent(.executing(label))
                 }
                 var context = analysis.context
                 // تعلّم بصري معزول من وسوم المقطع وحدها،
@@ -1908,7 +2133,7 @@ final class AppModel: ObservableObject {
                     externalTexts: opinion.records.map {
                         $0.title + " " + $0.snippet
                     })
-                self.messages.append(ChatMessage(
+                self.appendIfCurrent(ChatMessage(
                     isUser: false, text: reviewed.text,
                     passages: Array(opinion.passages.prefix(2)),
                     morePassages: Array(opinion.passages.dropFirst(2)),
@@ -1975,7 +2200,7 @@ final class AppModel: ObservableObject {
                         keywords.isEmpty ? claim.text : keywords,
                         category: .trusted,
                         onBook: { [weak self] title in
-                            self?.activity = .searchingBook(title)
+                            self?.setActivityIfCurrent(.searchingBook(title))
                         })
                     let ranked = SheikhMind.selfCheck(
                         SheikhMind.rank(found, query: claim.text,
@@ -2120,7 +2345,7 @@ final class AppModel: ObservableObject {
             let found = await store.search(
                 "الشهيد قتل في سبيل الله", category: .trusted,
                 onBook: { [weak self] title in
-                    self?.activity = .searchingBook(title)
+                    self?.setActivityIfCurrent(.searchingBook(title))
                 })
             bookEvidence = SheikhMind.selfCheck(
                 SheikhMind.rank(found, query: "الشهيد قتل في سبيل الله",
@@ -2152,8 +2377,8 @@ final class AppModel: ObservableObject {
             note("المتكلم لم يثبت اسمه بعد يا شيخ، فلا أفحص طعناً في مجهول. قل لي «المتكلم اسمه كذا» أولاً.")
             return
         }
-        isAnswering = true
-        defer { isAnswering = false; activity = nil }
+        setAnsweringIfCurrent(true)
+        defer { clearAnswerStateIfCurrent() }
         let outcome = await searchExternal(
             name + " طعن اتهام", deep: true,
             variants: ["\(name) اتهام طعن تحقق مصدر",
@@ -2204,13 +2429,13 @@ final class AppModel: ObservableObject {
             "\($0.title) — \($0.urlString)"
         })
         saveMemory()
-        messages.append(ChatMessage(
+        appendIfCurrent(ChatMessage(
             isUser: false, text: lines.joined(separator: "\n"),
             externalRecords: outcome.records))
         memory.recordAssistant(lines.joined(separator: "\n"))
         saveMemory()
         if speakAnswer {
-            await voice.speakAndWait(
+            await speakIfCurrent(
                 String(lines.joined(separator: " ").prefix(800)))
         }
     }
@@ -2280,8 +2505,8 @@ final class AppModel: ObservableObject {
                 intent: .person, topic: .personFact)
             memory.corrections.append("متكلم المقطع: \(name)")
             saveMemory()
-            isAnswering = true
-            defer { isAnswering = false; activity = nil }
+            setAnsweringIfCurrent(true)
+            defer { clearAnswerStateIfCurrent() }
             let opinion = await videoOpinion(
                 context: &context,
                 candidates: [(name, "أخبرتني أنت باسمه")])
@@ -2294,7 +2519,7 @@ final class AppModel: ObservableObject {
                 externalTexts: opinion.records.map {
                     $0.title + " " + $0.snippet
                 })
-            messages.append(ChatMessage(
+            appendIfCurrent(ChatMessage(
                 isUser: false, text: reviewed.text,
                 passages: Array(opinion.passages.prefix(2)),
                 morePassages: Array(opinion.passages.dropFirst(2)),
@@ -2302,7 +2527,7 @@ final class AppModel: ObservableObject {
             memory.recordAssistant(reviewed.text)
             saveMemory()
             if speakAnswer {
-                await voice.speakAndWait(
+                await speakIfCurrent(
                     String(reviewed.text.prefix(800)))
             }
             return true
@@ -2311,11 +2536,16 @@ final class AppModel: ObservableObject {
                           "ماذا قال", "لخصه", "رايك فيه", "رأيك فيه",
                           "منهجه", "منهج المتكلم"]
             .contains { value.contains(LibraryStore.normalized($0)) }
-        let aboutAttacks = ["طعن", "يطعن", "يتهمه", "اتهام الناس",
-                            "الناس تقول عنه", "شنو يقولون عنه"]
+        // ضمير أو عبارة مربوطة بالمقطع فقط: «شهيد» و«طعن»
+        // العاريان كانا يخطفان سؤالاً دينياً جديداً إلى آخر
+        // مقطع محفوظ متى وُجد.
+        let aboutAttacks = ["طعن الناس فيه", "يطعن فيه",
+                            "يطعن بيه", "يتهمه",
+                            "الناس تقول عنه", "شنو يقولون عنه",
+                            "طعن فيه", "اتهام الناس له"]
             .contains { value.contains(LibraryStore.normalized($0)) }
         let aboutDeath = ["هل مات", "هل هو ميت", "هل قتل",
-                          "شهيد", "رحمه الله"]
+                          "هو شهيد", "مات شهيد", "رحمه الله"]
             .contains { value.contains(LibraryStore.normalized($0)) }
         guard aboutVideo || aboutAttacks || aboutDeath else {
             return false
@@ -2326,12 +2556,12 @@ final class AppModel: ObservableObject {
                 speakAnswer: speakAnswer)
             return true
         }
-        isAnswering = true
-        defer { isAnswering = false; activity = nil }
+        setAnsweringIfCurrent(true)
+        defer { clearAnswerStateIfCurrent() }
         if aboutDeath, let name = context.speaker {
             let research = await researchSpeaker(
                 name: name, contradiction: false)
-            messages.append(ChatMessage(
+            appendIfCurrent(ChatMessage(
                 isUser: false,
                 text: research.lines.joined(separator: "\n"),
                 passages: research.passages,
@@ -2354,7 +2584,7 @@ final class AppModel: ObservableObject {
             externalTexts: opinion.records.map {
                 $0.title + " " + $0.snippet
             })
-        messages.append(ChatMessage(
+        appendIfCurrent(ChatMessage(
             isUser: false, text: reviewed.text,
             passages: Array(opinion.passages.prefix(2)),
             morePassages: Array(opinion.passages.dropFirst(2)),
@@ -2362,7 +2592,7 @@ final class AppModel: ObservableObject {
         memory.recordAssistant(reviewed.text)
         saveMemory()
         if speakAnswer {
-            await voice.speakAndWait(String(reviewed.text.prefix(800)))
+            await speakIfCurrent(String(reviewed.text.prefix(800)))
         }
         return true
     }
@@ -2374,8 +2604,8 @@ final class AppModel: ObservableObject {
                                 speakAnswer: Bool) async {
         lastTopic = original
         lastTopicReligious = true
-        isAnswering = true
-        defer { isAnswering = false; activity = nil }
+        setAnsweringIfCurrent(true)
+        defer { clearAnswerStateIfCurrent() }
         let queries = [original,
                        "علامات الساعة أشراطها حديث",
                        "المهدي الدجال حديث آخر الزمان",
@@ -2385,7 +2615,7 @@ final class AppModel: ObservableObject {
             let found = await store.search(
                 query, category: .trusted,
                 onBook: { [weak self] title in
-                    self?.activity = .searchingBook(title)
+                    self?.setActivityIfCurrent(.searchingBook(title))
                 })
             for passage in found
             where !passages.contains(where: { $0.id == passage.id }) {
@@ -2431,7 +2661,7 @@ final class AppModel: ObservableObject {
             "\($0.title) — \($0.urlString)"
         } + passages.map { "\($0.bookTitle) — \($0.locator)" })
         saveMemory()
-        messages.append(ChatMessage(
+        appendIfCurrent(ChatMessage(
             isUser: false, text: reviewed.text,
             passages: Array(passages.prefix(2)),
             morePassages: Array(passages.dropFirst(2)),
@@ -2439,7 +2669,7 @@ final class AppModel: ObservableObject {
         memory.recordAssistant(reviewed.text)
         saveMemory()
         if speakAnswer {
-            await voice.speakAndWait(String(reviewed.text.prefix(900)))
+            await speakIfCurrent(String(reviewed.text.prefix(900)))
         }
     }
 
@@ -2453,28 +2683,28 @@ final class AppModel: ObservableObject {
     /// بقيوده في الكتب، بلا تعميم على كل فرد ولا تهديد.
     private func answerExactPhrase(_ phrase: String,
                                    speakAnswer: Bool) async {
-        isAnswering = true
-        defer { isAnswering = false; activity = nil }
-        activity = .verifying
+        setAnsweringIfCurrent(true)
+        defer { clearAnswerStateIfCurrent() }
+        setActivityIfCurrent(.verifying)
         let found = await store.searchExactPhrase(phrase)
-        lastResults = found
+        setLastResultsIfCurrent(found)
         let text = SheikhEntityPolicy.polishGenerated(found.isEmpty
             ? "لم أجده في مكتبتك بهذا التتابع المطبّع يا شيخ، فلا أخترع موضعاً. جرّب كلمات أقرب أو صحح كلمة واحدة."
-            : "وجدته يا شيخ في \(found.count) موضعاً\(found.count == 100 ? " على الأقل، وأعرض أول مئة" : "")، بلا كبت تكرار. النصوص المرفقة حرفية بكتبها وأبوابها ومراجعها.")
-        messages.append(ChatMessage(
+            : "وجدته يا شيخ في \(SheikhEntityPolicy.counted(found.count, one: "موضع واحد", two: "موضعين", few: "مواضع", many: "موضعاً", hundred: "موضع"))\(found.count == 100 ? " على الأقل، وأعرض أول مئة" : "")، بلا كبت تكرار. النصوص المرفقة حرفية بكتبها وأبوابها ومراجعها.")
+        appendIfCurrent(ChatMessage(
             isUser: false, text: text,
             passages: Array(found.prefix(3)),
             morePassages: Array(found.dropFirst(3))))
         memory.recordAssistant(text)
         saveMemory()
-        if speakAnswer { await voice.speakAndWait(text) }
+        if speakAnswer { await speakIfCurrent(text) }
     }
 
     private func answerBlockedDescription(
         name: String, description: String, speakAnswer: Bool
     ) async {
-        isAnswering = true
-        defer { isAnswering = false; activity = nil }
+        setAnsweringIfCurrent(true)
+        defer { clearAnswerStateIfCurrent() }
         var saved = SheikhEntityPolicy.blocks()
         if let index = saved.firstIndex(where: { $0.name == name }),
            !saved[index].descriptions.contains(description) {
@@ -2488,7 +2718,7 @@ final class AppModel: ObservableObject {
             let found = await store.search(
                 trait, category: .trusted,
                 onBook: { [weak self] title in
-                    self?.activity = .searchingBook(title)
+                    self?.setActivityIfCurrent(.searchingBook(title))
                 })
             for passage in found
             where !passages.contains(where: { $0.id == passage.id }) {
@@ -2511,15 +2741,15 @@ final class AppModel: ObservableObject {
         }
         // الأسطر تحمل وصف المستخدم، فلا يمر عليها مدقق اللغة.
         let text = lines.joined(separator: "\n")
-        lastResults = passages
-        messages.append(ChatMessage(
+        setLastResultsIfCurrent(passages)
+        appendIfCurrent(ChatMessage(
             isUser: false, text: text,
             passages: Array(passages.prefix(2)),
             morePassages: Array(passages.dropFirst(2))))
         memory.recordAssistant(text)
         saveMemory()
         if speakAnswer {
-            await voice.speakAndWait(String(text.prefix(900)))
+            await speakIfCurrent(String(text.prefix(900)))
         }
     }
 
@@ -2529,8 +2759,8 @@ final class AppModel: ObservableObject {
         lastTopic = topic
         lastTopicReligious = true
         discussionTopic = nil
-        isAnswering = true
-        defer { isAnswering = false; activity = nil }
+        setAnsweringIfCurrent(true)
+        defer { clearAnswerStateIfCurrent() }
         let outcome = await searchExternal(
             topic, deep: true,
             variants: SheikhDoctrineGuard.groupQueries(topic: topic))
@@ -2542,7 +2772,7 @@ final class AppModel: ObservableObject {
         let baseFound = await store.search(
             topic, category: .trusted,
             onBook: { [weak self] title in
-                self?.activity = .searchingBook(title)
+                self?.setActivityIfCurrent(.searchingBook(title))
             })
         for passage in baseFound where !seenIDs.contains(passage.id) {
             seenIDs.insert(passage.id)
@@ -2555,18 +2785,18 @@ final class AppModel: ObservableObject {
             let found = await store.search(
                 keywords, category: .trusted,
                 onBook: { [weak self] title in
-                    self?.activity = .searchingBook(title)
+                    self?.setActivityIfCurrent(.searchingBook(title))
                 })
             for passage in found where !seenIDs.contains(passage.id) {
                 seenIDs.insert(passage.id)
                 passages.append(passage)
             }
         }
-        activity = .verifying
+        setActivityIfCurrent(.verifying)
         let ranked = SheikhMind.selfCheck(
             SheikhMind.rank(passages, query: topic, cap: 6).ranked)
         passages = ranked.map { $0.passage }
-        lastResults = passages
+        setLastResultsIfCurrent(passages)
         var lines = [SheikhUniversal.identityLine]
         let specified = ["العراق", "سوريا", "لبنان", "مصر", "فلسطين",
                          "اليمن", "الاردن", "الأردن", "السعودية",
@@ -2651,7 +2881,7 @@ final class AppModel: ObservableObject {
                 "\($0.title) — \($0.urlString)"
             } + passages.map { "\($0.bookTitle) — \($0.locator)" })
         saveMemory()
-        messages.append(ChatMessage(
+        appendIfCurrent(ChatMessage(
             isUser: false, text: reviewed.text,
             passages: Array(passages.prefix(2)),
             morePassages: Array(passages.dropFirst(2)),
@@ -2659,7 +2889,7 @@ final class AppModel: ObservableObject {
         memory.recordAssistant(reviewed.text)
         saveMemory()
         if speakAnswer {
-            await voice.speakAndWait(
+            await speakIfCurrent(
                 String(reviewed.text.prefix(900)))
         }
     }
@@ -2669,20 +2899,20 @@ final class AppModel: ObservableObject {
     /// على وجوه وبلا حكم على ما ليس في النص.
     private func answerTranscriptComment(_ original: String,
                                          speakAnswer: Bool) async {
-        isAnswering = true
-        defer { isAnswering = false; activity = nil }
+        setAnsweringIfCurrent(true)
+        defer { clearAnswerStateIfCurrent() }
         let keywords = SheikhMind.keywords(from: original, limit: 8)
         let query = keywords.joined(separator: " ")
         let found = await store.search(
             query, category: .trusted,
             onBook: { [weak self] title in
-                self?.activity = .searchingBook(title)
+                self?.setActivityIfCurrent(.searchingBook(title))
             })
-        activity = .verifying
+        setActivityIfCurrent(.verifying)
         let ranked = SheikhMind.selfCheck(
             SheikhMind.rank(found, query: query, cap: 4).ranked)
         let passages = ranked.map { $0.passage }
-        lastResults = passages
+        setLastResultsIfCurrent(passages)
         lastTopic = "تعليق على نص مقطع"
         lastTopicReligious = true
         var lines = ["يا شيخ، أعلق على النص الذي أرفقته أنت وحده، لا على صورة ولا وجه ولا كلام لم يصلني. كلماته المفتاحية: \(keywords.joined(separator: "، ")). والأسماء عندي كما في نصك فقط."]
@@ -2697,13 +2927,13 @@ final class AppModel: ObservableObject {
             question: original,
             generated: lines.joined(separator: "\n"),
             evidence: passages)
-        messages.append(ChatMessage(
+        appendIfCurrent(ChatMessage(
             isUser: false, text: reviewed.text,
             passages: passages))
         memory.recordAssistant(reviewed.text)
         saveMemory()
         if speakAnswer {
-            await voice.speakAndWait(
+            await speakIfCurrent(
                 String(reviewed.text.prefix(800)))
         }
     }
@@ -2719,8 +2949,8 @@ final class AppModel: ObservableObject {
         lastTopic = claim.claim
         lastTopicReligious = claim.religious
         discussionTopic = nil
-        isAnswering = true
-        defer { isAnswering = false; activity = nil }
+        setAnsweringIfCurrent(true)
+        defer { clearAnswerStateIfCurrent() }
         // النسبة: استعلام القائل وكلمات الادعاء وحده يذهب إلى Tavily.
         var records: [ExternalRecord] = []
         var failures: [String] = []
@@ -2737,14 +2967,14 @@ final class AppModel: ObservableObject {
             let found = await store.search(
                 claim.claim, category: .trusted,
                 onBook: { [weak self] title in
-                    self?.activity = .searchingBook(title)
+                    self?.setActivityIfCurrent(.searchingBook(title))
                 })
-            activity = .verifying
+            setActivityIfCurrent(.verifying)
             let ranked = SheikhMind.selfCheck(
                 SheikhMind.rank(found, query: claim.claim, cap: 4).ranked)
             passages = ranked.map { $0.passage }
             confidence = ranked.first?.confidence ?? ""
-            lastResults = passages
+            setLastResultsIfCurrent(passages)
         }
         var lines = ["يا شيخ، أفصل لك ثلاثة أشياء لا أخلطها:"]
         lines.append("أولاً — ثبوت النسبة: "
@@ -2790,7 +3020,7 @@ final class AppModel: ObservableObject {
                     $0.title + " " + $0.snippet
                 })
             : nil
-        messages.append(ChatMessage(
+        appendIfCurrent(ChatMessage(
             isUser: false,
             text: reviewed?.text ?? lines.joined(separator: "\n"),
             passages: passages, externalRecords: records))
@@ -2798,7 +3028,7 @@ final class AppModel: ObservableObject {
             reviewed?.text ?? lines.joined(separator: "\n"))
         saveMemory()
         if speakAnswer {
-            await voice.speakAndWait(String(
+            await speakIfCurrent(String(
                 (reviewed?.text ?? lines.joined(separator: " "))
                     .prefix(900)))
         }
@@ -2810,26 +3040,26 @@ final class AppModel: ObservableObject {
                                   speakAnswer: Bool) async {
         lastTopic = "\(first) و\(second)"
         lastTopicReligious = true
-        isAnswering = true
-        defer { isAnswering = false; activity = nil }
+        setAnsweringIfCurrent(true)
+        defer { clearAnswerStateIfCurrent() }
         var allPassages: [DisplayPassage] = []
         var lines = ["يا شيخ، أقارن من القرآن وكتبك وحدها: «\(first)» و«\(second)». الفرق يقرأ من لفظ النصين المرفقين، لا أخترع فرقاً من عندي:"]
         for side in [first, second] {
             let found = await store.search(side, category: .trusted,
                                            onBook: { [weak self] title in
-                                               self?.activity = .searchingBook(title)
+                                               self?.setActivityIfCurrent(.searchingBook(title))
                                            })
-            activity = .verifying
+            setActivityIfCurrent(.verifying)
             let ranked = SheikhMind.selfCheck(
                 SheikhMind.rank(found, query: side, cap: 3).ranked)
             if ranked.isEmpty {
                 lines.append("• «\(side)»: لم أجده في مكتبتك.")
             } else {
-                lines.append("• «\(side)»: \(ranked.count) مقطعاً، ثقة أقواها \(ranked[0].confidence)، من \(ranked[0].passage.bookTitle) — \(ranked[0].passage.locator).")
+                lines.append("• «\(side)»: \(SheikhEntityPolicy.counted(ranked.count, one: "مقطع واحد", two: "مقطعان", few: "مقاطع", many: "مقطعاً", hundred: "مقطع"))، ثقة أقواها \(ranked[0].confidence)، من \(ranked[0].passage.bookTitle) — \(ranked[0].passage.locator).")
                 allPassages.append(contentsOf: ranked.map { $0.passage })
             }
         }
-        lastResults = allPassages
+        setLastResultsIfCurrent(allPassages)
         memory.remember(topic: lastTopic ?? first,
                         sources: allPassages.map {
                             "\($0.bookTitle) — \($0.locator)" })
@@ -2838,22 +3068,35 @@ final class AppModel: ObservableObject {
             question: "\(first) و\(second)",
             generated: lines.joined(separator: "\n"),
             evidence: allPassages)
-        messages.append(ChatMessage(isUser: false,
+        appendIfCurrent(ChatMessage(isUser: false,
                                     text: reviewed.text,
                                     passages: allPassages))
         memory.recordAssistant(reviewed.text)
         saveMemory()
         if speakAnswer {
-            await voice.speakAndWait(reviewed.text)
+            await speakIfCurrent(reviewed.text)
         }
     }
 
     private func answer(_ query: String, speakAnswer: Bool) async {
+        guard requestIsCurrent else { return }
         lastTopic = query
         lastTopicReligious = true
-        isAnswering = true
-        defer { isAnswering = false; activity = nil }
-        activity = .thinking
+        setAnsweringIfCurrent(true)
+        defer { clearAnswerStateIfCurrent() }
+        setActivityIfCurrent(.thinking)
+        let incident = SheikhDirectAnswer.describedIncident(query)
+        if let incident, incident.searchQuery.isEmpty {
+            let plain = SheikhDirectAnswer.describedVerdict(
+                incident, ranked: [])
+            let plainText = plain.headline + "\n" + plain.explanation
+            appendIfCurrent(ChatMessage(isUser: false, text: plainText))
+            memory.recordAssistant(plainText)
+            saveMemory()
+            if speakAnswer { await speakIfCurrent(plainText) }
+            return
+        }
+        let rankQuery = incident?.searchQuery ?? query
         // استعلامات معلنة إلى لفظ الدليل الحاسم في الكتب، كل
         // لفظ بحث مستقل تُدمج نتائجه بلا تكرار، حتى تصل الآية
         // والحديث معاً لا مقاطع حول الموضوع فقط.
@@ -2862,19 +3105,25 @@ final class AppModel: ObservableObject {
         // تفكير متعدد المراحل: تفسيرات واستعلامات من القصد
         // والموضوع والكيانات تضاف لاستعلامات لفظ الدليل،
         // والنتائج من السجلات وحدها بمعرفاتها.
+        // الاستعلام الواصل نهائي: متابعة الضمير ربطها التوجيه
+        // بنصها، فخطة البحث بلا موضوع ذاكرة سابق حتى لا يعيد
+        // resolvedFollowUp داخلها لصق سؤال قديم ببحث جديد.
+        var planMemory = memory
+        planMemory.topic = nil
         let plan = SheikhThinker.plan(
-            text: query, memory: memory, lastTopicReligious: true)
+            text: query, memory: planMemory, lastTopicReligious: true)
         // ترتيب تناوبي بلا احتكار مصدر، والباقي لمراجعة ثانية
         // إن ضعف الدليل؛ لا قصّ صامت لاستعلامات الخطة.
         let ordered = SheikhThinker.orderedQueries(
-            direct: SheikhDirectAnswer.searchQueries(query),
+            direct: (incident.map { [$0.searchQuery] } ?? [])
+                + SheikhDirectAnswer.searchQueries(query),
             planned: plan.queries)
         func collect(_ queries: [String]) async {
             for searchQuery in queries {
                 let found = await store.search(
                     searchQuery, category: .trusted,
                     onBook: { [weak self] title in
-                        self?.activity = .searchingBook(title)
+                        self?.setActivityIfCurrent(.searchingBook(title))
                     })
                 for passage in found
                 where !seenIDs.contains(passage.id) {
@@ -2883,12 +3132,14 @@ final class AppModel: ObservableObject {
                 }
             }
         }
+        setActivityIfCurrent(.executing(
+            "أبحث في كتبك عن سؤالك الحالي…"))
         await collect(ordered.first)
-        activity = .verifying
+        setActivityIfCurrent(.verifying)
         // ترتيب أدلة وإزالة تكرار وفحص ذاتي للمعرفات والعزل قبل
         // أي عرض؛ المعروض دليل أو دليلان والباقي مطوي.
         var ranked = SheikhMind.selfCheck(
-            SheikhMind.rank(trusted, query: query, cap: 8).ranked)
+            SheikhMind.rank(trusted, query: rankQuery, cap: 8).ranked)
         // مراجعة المدبر لجوابه قبل عرضه: إن فرغ الدليل، أو
         // غاب لفظ الحسم عن سؤال حكم، أعيد البحث ببقية
         // الاستعلامات (حتى أربعة) وقُبلت النتيجة فقط بتحسّن
@@ -2902,13 +3153,13 @@ final class AppModel: ObservableObject {
             || firstSufficiency.decision != .answer
             || (intentEarly == .question && !hadVerdict)
         if weak, !ordered.rest.isEmpty {
-            activity = .executing(
-                "أراجع الدليل وأعيد البحث بصيغ أخرى…")
+            setActivityIfCurrent(.executing(
+                "الدليل ضعيف الصلة بسؤالك؛ أعيد البحث بصيغ أخرى بلا سياق سابق…"))
             let trustedBefore = trusted
             let seenBefore = seenIDs
             await collect(Array(ordered.rest.prefix(4)))
             let retryRanked = SheikhMind.selfCheck(
-                SheikhMind.rank(trusted, query: query, cap: 8).ranked)
+                SheikhMind.rank(trusted, query: rankQuery, cap: 8).ranked)
             let nowVerdict = SheikhDirectAnswer.hasVerdict(
                 query: query, ranked: retryRanked)
             let retrySufficiency = SheikhMind.sufficiency(retryRanked)
@@ -2922,7 +3173,7 @@ final class AppModel: ObservableObject {
                 trusted = trustedBefore
                 seenIDs = seenBefore
             }
-            activity = .verifying
+            setActivityIfCurrent(.verifying)
         }
         // كفاية مخطط كلاود: صلة عابرة دون العتبة وبلا لفظ
         // حسم لا تصير جواباً واثقاً بعد الجولة التصحيحية.
@@ -2930,23 +3181,27 @@ final class AppModel: ObservableObject {
            !SheikhDirectAnswer.hasVerdict(query: query, ranked: ranked) {
             ranked = []
         }
-        activity = .executing("أفحص خانة الكتب المعادية للتحذير…")
+        setActivityIfCurrent(.executing("أفحص خانة الكتب المعادية للتحذير…"))
         let hostile = await store.search(query, category: .hostile)
-        activity = .verifying
+        setActivityIfCurrent(.verifying)
         let passages = ranked.map { $0.passage }
-        lastResults = passages
+        setLastResultsIfCurrent(passages)
         memory.remember(topic: query,
                         sources: passages.map {
                             "\($0.bookTitle) — \($0.locator)" })
         saveMemory()
         if passages.isEmpty {
-            messages.append(ChatMessage(
+            appendIfCurrent(ChatMessage(
                 isUser: false,
-                text: "يا شيخ، لم أجده في مكتبتك. \(store.libraryStateText) لن أخترع جواباً من خارجها. جرّب كلمات أقرب للفظ الكتب أو حدد الموضوع، وإن قصدت غيره قل «لا أقصد هذا، قصدي كذا».",
+                text: incident.map {
+                    let r = SheikhDirectAnswer.describedVerdict($0, ranked: [])
+                    return r.headline + "\n" + r.explanation
+                        + " " + store.libraryStateText
+                } ?? "يا شيخ، لم أجده في مكتبتك. \(store.libraryStateText) لن أخترع جواباً من خارجها. جرّب كلمات أقرب للفظ الكتب أو حدد الموضوع، وإن قصدت غيره قل «لا أقصد هذا، قصدي كذا».",
                 hostilePassages: hostile))
             memory.recordAssistant("لم أجده في مكتبتك: \(query)")
             saveMemory()
-            if speakAnswer { await voice.speakAndWait("يا شيخ، لم أجده في مكتبتك.") }
+            if speakAnswer { await speakIfCurrent("يا شيخ، لم أجده في مكتبتك.") }
             return
         }
         let intent = PrivateBrain.intent(LibraryStore.normalized(query))
@@ -2973,32 +3228,34 @@ final class AppModel: ObservableObject {
             }
             let reviewedLesson = SheikhDoctrineGuard.review(
                 question: query, generated: text, evidence: [first])
-            messages.append(ChatMessage(
+            appendIfCurrent(ChatMessage(
                 isUser: false, text: reviewedLesson.text,
                 passages: [first], hostilePassages: []))
             memory.recordAssistant(reviewedLesson.text)
             saveMemory()
             if speakAnswer {
-                await voice.speakAndWait(reviewedLesson.text)
+                await speakIfCurrent(reviewedLesson.text)
             }
             return
         }
         // جواب مباشر أولاً من لفظ نص راجع بمعرفه، ثم دليل أو
         // دليلان قصيران، والباقي خلف «المزيد من الأدلة».
-        let direct = SheikhDirectAnswer.compose(
+        let direct = incident.map {
+            SheikhDirectAnswer.describedVerdict($0, ranked: ranked)
+        } ?? SheikhDirectAnswer.compose(
             query: query, ranked: ranked,
             prefersLong: memory.prefersLong)
         let text = direct.headline + "\n" + direct.explanation
         // روابط ذاكرة العلم خلف «المزيد من الأدلة»: تفسير
         // الآية وشرح الحديث بسببهما وثقتهما، لا في وجه الجواب.
-        activity = .executing("أربط الدليل بتفسيره وشرحه وما يستشهد به…")
+        setActivityIfCurrent(.executing("أربط الدليل بتفسيره وشرحه وما يستشهد به…"))
         let related = await store.relatedEvidence(for: direct.primary)
             .filter { candidate in
                 !direct.primary.contains(where: { $0.id == candidate.id })
                     && !direct.more.contains(where: { $0.id == candidate.id })
             }
         let more = related + direct.more
-        lastResults = direct.primary + more
+        setLastResultsIfCurrent(direct.primary + more)
         // حارس ديني شامل قبل العرض والنطق: إن خالف الجواب
         // سجلاً أو ميّع نصاً واضحاً أو قبل مقدمة موجهة أعيد
         // بناؤه من السجلات، ولا يخرج بصوته ما حُذف من عرضه.
@@ -3006,7 +3263,7 @@ final class AppModel: ObservableObject {
             question: query, generated: text,
             evidence: direct.primary, more: more,
             includeFoundationLine: true)
-        messages.append(ChatMessage(
+        appendIfCurrent(ChatMessage(
             isUser: false, text: reviewed.text,
             passages: direct.primary,
             morePassages: more,
@@ -3015,13 +3272,13 @@ final class AppModel: ObservableObject {
         saveMemory()
         if speakAnswer {
             if reviewed.rebuilt || !reviewed.violations.isEmpty {
-                await voice.speakAndWait(
+                await speakIfCurrent(
                     String(reviewed.text.prefix(900)))
             } else {
                 let evidence = direct.primary.first.map {
                     " والدليل من \($0.bookTitle)، \($0.locator): \(String($0.text.prefix(320)))"
                 } ?? ""
-                await voice.speakAndWait(
+                await speakIfCurrent(
                     String((direct.headline + evidence).prefix(900)))
             }
         }

@@ -1423,13 +1423,13 @@ enum SheikhCurriculum {
         let lessons = list.reduce(0) { $0 + $1.lessons }
         let quizzes = list.reduce(0) { $0 + $1.quizzes }
         let correct = list.reduce(0) { $0 + $1.correct }
-        var lines = ["منهجك على جهازك يا شيخ: \(list.count) موضوعاً، \(lessons) درساً، أجبت \(correct) من \(quizzes) اختباراً."]
+        var lines = ["منهجك على جهازك يا شيخ: \(SheikhEntityPolicy.counted(list.count, one: "موضوع واحد", two: "موضوعان", few: "موضوعات", many: "موضوعاً", hundred: "موضوع"))، \(SheikhEntityPolicy.counted(lessons, one: "درس واحد", two: "درسان", few: "دروس", many: "درساً", hundred: "درس"))، أجبت \(correct) من \(SheikhEntityPolicy.counted(quizzes, one: "اختبار واحد", two: "اختبارين", few: "اختبارات", many: "اختباراً", hundred: "اختبار"))."]
         if due.isEmpty {
             let next = list.min { $0.dueAt < $1.dueAt }
             let days = next.map {
                 max(1, Int((($0.dueAt - now) / 86400).rounded(.up)))
             } ?? 1
-            lines.append("لا مراجعة مستحقة الآن؛ أقربها «\(next?.topic ?? "")» بعد نحو \(days) يوم. قل «درس» بموضوع جديد أو «اختبرني في \(next?.topic ?? "")» إن أردت التقديم.")
+            lines.append("لا مراجعة مستحقة الآن؛ أقربها «\(next?.topic ?? "")» بعد نحو \(SheikhEntityPolicy.counted(days, one: "يوم واحد", two: "يومين", few: "أيام", many: "يوماً", hundred: "يوم")). قل «درس» بموضوع جديد أو «اختبرني في \(next?.topic ?? "")» إن أردت التقديم.")
         } else {
             lines.append("مستحق للمراجعة الآن (\(due.count)):")
             for progress in due.prefix(5) {
@@ -1444,7 +1444,7 @@ enum SheikhCurriculum {
                              topic: String) -> String? {
         guard let progress = list.first(where: { $0.topic == key(topic) })
         else { return nil }
-        return "تقدمك في «\(progress.topic)»: دروس \(progress.lessons)، صواب \(progress.correct) من \(progress.quizzes) اختباراً. اسألني «شنو أراجع اليوم» لجدول مراجعتك."
+        return "تقدمك في «\(progress.topic)»: دروس \(progress.lessons)، صواب \(progress.correct) من \(SheikhEntityPolicy.counted(progress.quizzes, one: "اختبار واحد", two: "اختبارين", few: "اختبارات", many: "اختباراً", hundred: "اختبار")). اسألني «شنو أراجع اليوم» لجدول مراجعتك."
     }
 }
 
@@ -3189,13 +3189,20 @@ enum SheikhMind {
         _ lanes: [(name: String, weight: Double, ids: [String])],
         constant: Double = 60
     ) -> [String: (score: Double, lanes: [String])] {
+        // ثابت أو وزن غير منتهٍ أو ثابت غير موجب كان يصنع
+        // قسمة صفر وNaN يسممان كل ترتيب بعده، والمكرر داخل
+        // مسار كان يزيح رتبة من بعده ولو لم يحسب له شيء:
+        // [أ، أ، ب] رتبة ب فيها اثنان لا ثلاثة.
+        let safeConstant = constant.isFinite && constant > 0
+            ? constant : 60.0
         var result: [String: (score: Double, lanes: [String])] = [:]
-        for lane in lanes {
+        for lane in lanes where lane.weight.isFinite {
             var seen: Set<String> = []
-            for (index, id) in lane.ids.enumerated()
-            where seen.insert(id).inserted {
+            var rank = 0
+            for id in lane.ids where seen.insert(id).inserted {
+                rank += 1
                 var item = result[id] ?? (score: 0.0, lanes: [String]())
-                item.score += lane.weight / (constant + Double(index + 1))
+                item.score += lane.weight / (safeConstant + Double(rank))
                 item.lanes.append(lane.name)
                 result[id] = item
             }
@@ -3203,30 +3210,99 @@ enum SheikhMind {
         return result
     }
 
+    /// نسبة آمنة في [0، 1]: غير المنتهي صفر، لا درجة تتجاوز
+    /// سقفها المعلن ولا NaN يعبر إلى قرار أو ترتيب.
+    static func unitInterval(_ value: Double) -> Double {
+        value.isFinite ? max(0.0, min(1.0, value)) : 0.0
+    }
+
     static func sufficiency(_ ranked: [RankedEvidence]) -> Sufficiency {
-        guard let top = ranked.max(by: { $0.coverage < $1.coverage })
-        else {
+        guard !ranked.isEmpty else {
             return Sufficiency(score: 0, decision: .abstain,
                                topCoverage: 0, sourceCount: 0,
                                exactPhrase: false)
         }
+        // max على تغطية NaN غير معرف النتيجة عملياً، وتغطية
+        // فوق واحد كانت تتجاوز سقف الدرجة قبل قصها وحدها.
+        var topCoverage: Double = 0
+        for item in ranked {
+            topCoverage = max(topCoverage, unitInterval(item.coverage))
+        }
         let sources = Set(ranked.map { $0.passage.bookID }).count
         let exact = ranked.contains { $0.exactPhrase }
         let diversity = min(1.0, Double(sources) / 3.0)
-        let score = min(1.0, 0.72 * top.coverage
-                        + 0.13 * diversity
-                        + (exact ? 0.15 : 0.0))
+        // السقف بالضبط 0.72 + 0.13 + 0.15 = 1.0.
+        let score = unitInterval(0.72 * topCoverage
+                                 + 0.13 * diversity
+                                 + (exact ? 0.15 : 0.0))
         let decision: SufficiencyDecision
-        if top.coverage < 0.34 && !exact {
+        if topCoverage < 0.34 && !exact {
             decision = .abstain
-        } else if top.coverage < 0.67 || score < 0.62 {
+        } else if topCoverage < 0.67 || score < 0.62 {
             decision = .searchMore
         } else {
             decision = .answer
         }
         return Sufficiency(score: score, decision: decision,
-                           topCoverage: top.coverage,
+                           topCoverage: topCoverage,
                            sourceCount: sources, exactPhrase: exact)
+    }
+
+    /// قرب مجموعات السؤال من أصغر نافذة حقيقية تجمع موضعاً
+    /// من كل مجموعة، بنافذة منزلقة. أقرب موضع لمرساة وحده
+    /// ليس الأصغر: مرساة 10 ومجموعة عند 1 و20 وأخرى عند 20
+    /// أقربها 1 فنافذة 20، والأصغر 10...20 أي 11. النتيجة
+    /// 1 / (1 + الزائد عن عدد المجموعات / 8)، في (0، 1].
+    static func proximityScore(_ groupPositions: [[Int]]) -> Double {
+        let groups = groupPositions.filter { !$0.isEmpty }
+        if groups.isEmpty { return 0 }
+        if groups.count == 1 { return 1.0 }
+        var events: [(position: Int, group: Int)] = []
+        for (group, positions) in groups.enumerated() {
+            for position in positions {
+                events.append((position: position, group: group))
+            }
+        }
+        events.sort { $0.position < $1.position }
+        var counts = [Int](repeating: 0, count: groups.count)
+        var covered = 0
+        var left = 0
+        var bestSpan: Int?
+        for right in events.indices {
+            let group = events[right].group
+            if counts[group] == 0 { covered += 1 }
+            counts[group] += 1
+            while covered == groups.count {
+                let span = events[right].position
+                    - events[left].position + 1
+                if bestSpan == nil || span < (bestSpan ?? span) {
+                    bestSpan = span
+                }
+                let leaving = events[left].group
+                counts[leaving] -= 1
+                if counts[leaving] == 0 { covered -= 1 }
+                left += 1
+            }
+        }
+        guard let span = bestSpan else { return 0 }
+        let extra = max(0, span - groups.count)
+        return 1.0 / (1.0 + Double(extra) / 8.0)
+    }
+
+    /// مرتّب الميزات الخطي وحده، بأوزانه المعلنة ومدخلات
+    /// مقصوصة إلى [0، 1]؛ سقفه 6.6 وأرضيته صفر.
+    static func featureScore(coverage: Double, proximity: Double,
+                             headingCoverage: Double,
+                             exactPhrase: Bool,
+                             rulingFormula: Bool,
+                             normalizedRRF: Double) -> Double {
+        var score = 1.5 * unitInterval(coverage)
+        score += 0.8 * unitInterval(proximity)
+        score += 1.2 * unitInterval(headingCoverage)
+        if exactPhrase { score += 1.5 }
+        if rulingFormula { score += 0.6 }
+        score += unitInterval(normalizedRRF)
+        return score
     }
 
     /// مدقق اقتباس ومصدر: ديني موثوق فقط، معرفات ومرجع كاملة،
@@ -3323,29 +3399,7 @@ enum SheikhMind {
                 }
                 if !positions.isEmpty { groupPositions.append(positions) }
             }
-            var proximity: Double = 0
-            if groupPositions.count == 1 {
-                proximity = 1.0
-            } else if groupPositions.count > 1 {
-                var bestSpan: Int = textWords.count
-                for anchor in groupPositions[0] {
-                    var low: Int = anchor
-                    var high: Int = anchor
-                    for positions in groupPositions.dropFirst() {
-                        var nearest: Int = positions[0]
-                        for position in positions
-                        where abs(position - anchor)
-                            < abs(nearest - anchor) {
-                            nearest = position
-                        }
-                        low = min(low, nearest)
-                        high = max(high, nearest)
-                    }
-                    bestSpan = min(bestSpan, high - low + 1)
-                }
-                let extra: Int = max(0, bestSpan - groupPositions.count)
-                proximity = 1.0 / (1.0 + Double(extra) / 8.0)
-            }
+            let proximity = proximityScore(groupPositions)
             let rulingWords: Set<String> = [
                 "يجوز", "يحرم", "حرام", "حلال", "يجب", "واجب",
                 "يبطل", "باطل", "مكروه", "مباح", "فرض", "ممنوع",
@@ -3420,16 +3474,18 @@ enum SheikhMind {
         let wantsRuling: Bool = !queryWords
             .intersection(rulingQueryWords).isEmpty
         var maxRRF: Double = 0
-        for item in scored { maxRRF = max(maxRRF, item.rrfScore) }
+        for item in scored where item.rrfScore.isFinite {
+            maxRRF = max(maxRRF, item.rrfScore)
+        }
         for index in scored.indices {
             let item = scored[index]
-            var score: Double = 1.5 * item.coverage
-            score += 0.8 * item.proximity
-            score += 1.2 * item.headingCoverage
-            if item.exactPhrase { score += 1.5 }
-            if wantsRuling && item.rulingFormula { score += 0.6 }
-            if maxRRF > 0 { score += item.rrfScore / maxRRF }
-            scored[index].featureScore = score
+            scored[index].featureScore = featureScore(
+                coverage: item.coverage, proximity: item.proximity,
+                headingCoverage: item.headingCoverage,
+                exactPhrase: item.exactPhrase,
+                rulingFormula: wantsRuling && item.rulingFormula,
+                normalizedRRF: maxRRF > 0
+                    ? item.rrfScore / maxRRF : 0)
         }
         scored.sort {
             // القرآن مصدر الدين الأول: آياته تتقدم الكتب، وبينها
@@ -3480,9 +3536,13 @@ enum SheikhMind {
         // المقاعد الباقية بالتغطية ثم الدرجة، لا بأولوية عرض
         // القرآن: آية ثانية ضعيفة لا تطرد نصاً حاسماً أقوى.
         for item in unique.sorted(by: {
-            $0.coverage != $1.coverage
-                ? $0.coverage > $1.coverage
-                : $0.featureScore > $1.featureScore
+            if $0.coverage != $1.coverage {
+                return $0.coverage > $1.coverage
+            }
+            if $0.featureScore != $1.featureScore {
+                return $0.featureScore > $1.featureScore
+            }
+            return $0.retrievalOrder < $1.retrievalOrder
         }) where keptIDs.count < limit {
             keptIDs.insert(item.passage.id)
         }
@@ -3545,10 +3605,10 @@ enum SheikhMind {
             let items = ranked.filter { $0.passage.bookTitle == book }
             let locators = items.map { $0.passage.locator }
                 .joined(separator: "؛ ")
-            lines.append("• \(book): \(counts[book] ?? 0) مقطعاً (\(locators))، ثقة \(items.first?.confidence ?? "ضعيفة").")
+            lines.append("• \(book): \(SheikhEntityPolicy.counted(counts[book] ?? 0, one: "مقطع واحد", two: "مقطعان", few: "مقاطع", many: "مقطعاً", hundred: "مقطع")) (\(locators))، ثقة \(items.first?.confidence ?? "ضعيفة").")
         }
         if omitted > 0 {
-            lines.append("وحذفت \(omitted) مقطعاً مكرراً أو أضعف صلة. قل «اشرح أكثر» لعرض التالي، أو «درس» أعلّمك من أقواها، أو «اختبرني» أختبرك.")
+            lines.append("وحذفت \(SheikhEntityPolicy.counted(omitted, one: "مقطعاً واحداً مكرراً أو أضعف صلة", two: "مقطعين مكررين أو أضعف صلة", few: "مقاطع مكررة أو أضعف صلة", many: "مقطعاً مكرراً أو أضعف صلة", hundred: "مقطع مكرر أو أضعف صلة")). قل «اشرح أكثر» لعرض التالي، أو «درس» أعلّمك من أقواها، أو «اختبرني» أختبرك.")
         } else {
             lines.append("قل «هات الدليل» إن أردت إعادة أقواها، أو «درس» أو «اختبرني» في الموضوع نفسه.")
         }
@@ -4979,6 +5039,305 @@ enum SheikhDirectAnswer {
             line2 += " وطبّق قيد النص المرفق بمرجعه قبل تنزيله."
         }
         return (finalHeadline, line1 + "\n" + line2)
+    }
+
+    // MARK: حكم فلان بوصف المستخدم
+    //
+    // وصف المستخدم واقعة مفروضة منه لا ثبوت خارجي، والحكم
+    // من سجل مسترجع من كتبه وحده عبر bestVerdict القائم:
+    // لا قائمة أفعال وأحكام هنا، ألفاظ تصنيف النص المسترجع
+    // في verdictPhrases وحدها. الاستخراج نحوٌ خفيف: شخص
+    // وفعل كما قالهما، وظرف مذكور (نقل/فرض/إكراه/خطأ/جهل/
+    // مزاح) لا يخترع ظرفاً لم يذكره.
+
+    enum DescribedCircumstance: String, Sendable {
+        case quoting, hypothetical, coercion
+        case mistake, ignorance, joking
+
+        var label: String {
+            switch self {
+            case .quoting: return "نقلاً عن غيره"
+            case .hypothetical: return "فرضاً"
+            case .coercion: return "إكراهاً"
+            case .mistake: return "خطأً"
+            case .ignorance: return "جهلاً"
+            case .joking: return "مزاحاً"
+            }
+        }
+    }
+
+    struct DescribedIncident {
+        /// الشخص كما سماه المستخدم بلفظه الأصلي.
+        let person: String
+        /// الفعل أو المعتقد كما وصفه، بلا ذيل سؤال الحكم.
+        let act: String
+        /// استعلام بحث الكتب: ألفاظ الفعل وحدها، فارغ إن كان
+        /// الوصف مبهماً («سوه شي») فلا بحث أعمى.
+        let searchQuery: String
+        let circumstances: [DescribedCircumstance]
+    }
+
+    /// صيغ معقولة: «فلان يفعل كذا ما حكمه»، «شخص يقول...
+    /// هل هو كافر»، «زيد يشرب... شنو حكمه»، «شنو حكم واحد
+    /// يسوي...»، «من فعل... هل يكفر». سؤال فعل بلا شخص
+    /// («ما حكم الخمر») ليس منها ويرجع nil لمساره القائم.
+    static func describedIncident(
+        _ original: String) -> DescribedIncident? {
+        let originalWords = original.components(
+            separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }
+        let words = originalWords.map { LibraryStore.normalized($0) }
+        guard words.count >= 2 else { return nil }
+        // معنى أو نص أو شرح طلب علم لا حكم على شخص موصوف.
+        let wordSet = Set(words)
+        if !wordSet.isDisjoint(with: ["معني", "تفسير", "تعريف"]) {
+            return nil
+        }
+        var start = 0
+        var rulingFrame = false
+        let leading: Set<String> = [
+            "يا", "شيخ", "ما", "شنو", "ماذا", "هل", "حكم",
+            "فما", "شلون", "قلي", "كلي",
+        ]
+        while start < words.count, leading.contains(words[start]) {
+            if words[start] == "حكم" { rulingFrame = true }
+            start += 1
+        }
+        guard start < words.count else { return nil }
+        // ذيل سؤال الحكم على الشخص، يرجع فوق كلمات إطاره
+        // («شنو حكمه/هل هو كافر/هل فاعله كافر»).
+        let tailWords: Set<String> = [
+            "حكمه", "حكمها", "حكمهم", "كافر", "كافره", "يكفر",
+            "تكفر", "مرتد", "مرتده", "عاصي", "عاصيه", "فاسق",
+            "المله", "مسلم", "مسلمه",
+        ]
+        var tail: Int?
+        var doerTail = false
+        var index = start + 1
+        while index < words.count {
+            if tailWords.contains(words[index])
+                && (index >= words.count - 4
+                    || ["حكمه", "حكمها", "حكمهم"]
+                        .contains(words[index])) {
+                var cut = index
+                let frame: Set<String> = [
+                    "شنو", "ما", "هل", "فما", "هو", "هي", "يكون",
+                    "يصير", "لو", "او", "ام", "فاعله", "فاعلها",
+                    "صاحبه", "هذا", "بعده", "باقي",
+                ]
+                while cut > start + 1, frame.contains(words[cut - 1]) {
+                    if ["فاعله", "فاعلها", "صاحبه"]
+                        .contains(words[cut - 1]) {
+                        doerTail = true
+                    }
+                    cut -= 1
+                }
+                tail = cut
+                break
+            }
+            index += 1
+        }
+        let end = tail ?? words.count
+        guard end > start else { return nil }
+        let markers: Set<String> = [
+            "فلان", "فلانه", "شخص", "واحد", "وحده", "رجل",
+            "امراه", "شاب", "بنت", "اخوي", "اخي", "صديقي",
+            "صاحبي", "جاري", "ابوي", "امي", "ابني", "زوجتي",
+            "انسان", "رجال", "ناس", "قريبي", "زميلي",
+        ]
+        var personAt: Int?
+        for at in start..<min(end, start + 3) {
+            if markers.contains(words[at])
+                || (at == start && words[at] == "من") {
+                personAt = at
+                break
+            }
+        }
+        let person: String
+        let actStart: Int
+        if doerTail, personAt == nil {
+            person = "فاعل هذا الفعل"
+            actStart = start
+        } else if let personAt {
+            person = words[personAt] == "من"
+                ? "من فعل هذا" : originalWords[personAt]
+            actStart = personAt + 1
+        } else if tail != nil, end - start >= 2,
+                  !["اذا", "لو", "شرب", "ترك", "فعل", "قال"]
+                    .contains(words[start]) {
+            // اسم + فعل: ذيل حكم على شخص يجعل أول كلمة الاسم
+            // المذكور؛ بلا ذيل لا نخمن اسماً من جملة فعل.
+            person = originalWords[start]
+            actStart = start + 1
+        } else {
+            return nil
+        }
+        if tail == nil, !rulingFrame { return nil }
+        guard actStart < end else { return nil }
+        let act = originalWords[actStart..<end]
+            .joined(separator: " ")
+        var circumstances: [DescribedCircumstance] = []
+        func has(_ set: Set<String>) -> Bool {
+            !wordSet.isDisjoint(with: set)
+        }
+        func pair(_ a: String, _ b: String) -> Bool {
+            guard words.count >= 2 else { return false }
+            for at in 0..<(words.count - 1)
+            where words[at] == a && words[at + 1] == b {
+                return true
+            }
+            return false
+        }
+        if has(["ينقل", "نقل", "ناقل", "يروي", "نقلا", "روايه"])
+            || pair("يحجي", "عن") || pair("يحكي", "عن") {
+            circumstances.append(.quoting)
+        }
+        if has(["لو", "افرض", "فرضا", "تخيل", "اذا", "مثلا"]) {
+            circumstances.append(.hypothetical)
+        }
+        if has(["مكره", "اكراه", "اجبروه", "اجبره", "بالقوه",
+                "هددوه", "مهدد", "غصب", "مجبور"]) {
+            circumstances.append(.coercion)
+        }
+        if has(["خطا", "بالغلط", "غلطان", "ناسي", "نسي",
+                "نسيان", "سهوا"]) || pair("بدون", "قصد")
+            || pair("مو", "قاصد") {
+            circumstances.append(.mistake)
+        }
+        if has(["جاهل", "جهل", "بجهل", "ميدري", "ميعرف"])
+            || pair("ما", "يعرف") || pair("ما", "يدري") {
+            circumstances.append(.ignorance)
+        }
+        if has(["مزاح", "يمزح", "مازح", "مزح", "شقه", "يشاقي"]) {
+            circumstances.append(.joking)
+        }
+        // استعلام الفعل وحده: أفعال عامة ومبهم وظرف وإطار لا
+        // تسمي واقعة، فلا تستهلك مجموعات مطابقة في الكتب.
+        let dropped: Set<String> = [
+            "يفعل", "فعل", "يسوي", "سوي", "سوه", "سوى", "يعمل",
+            "عمل", "يقول", "قال", "تقول", "قالت", "يعتقد",
+            "يرتكب", "ارتكب", "يسويها", "يفعلها", "كذا", "وكذا",
+            "شي", "شيء", "شيئا", "شغله", "حاجه", "سالفه",
+            "امر", "هيج", "هيك", "غلطه", "ذنب", "معصيه",
+            "كلام", "حركه", "تصرف", "اذا", "لو", "مكره",
+            "اكراه", "اجبروه", "بالقوه", "هددوه", "مجبور",
+            "خطا", "بالغلط", "غلط", "ناسي", "جاهل", "جهل",
+            "بجهل", "مزاح", "يمزح", "مازح", "شقه", "ينقل",
+            "نقل", "يروي", "هو", "هي", "وهو", "وهي", "كان",
+            "ان", "انه", "انها", "عن", "غيره", "بدون", "قصد",
+        ]
+        let queryTokens = LibraryStore.tokens(act)
+            .filter { !dropped.contains($0) }
+        return DescribedIncident(
+            person: person, act: act,
+            searchQuery: queryTokens.joined(separator: " "),
+            circumstances: circumstances)
+    }
+
+    /// جواب مباشر حازم من أدلة مرتبة بحثت باستعلام الوصف:
+    /// حكم الفعل كما سماه السجل المسترجع، ثم سطر تنزيل شرطي
+    /// واحد على المعين بقيود السجل ومانع مذكور في الوصف.
+    /// لا هروب بـ«لا نكفر أحداً» حيث السجل صريح، ولا كفر أو
+    /// فسق بلفظ لم يقله السجل، ولا تحريض أو تهديد.
+    static func describedVerdict(
+        _ incident: DescribedIncident,
+        ranked: [SheikhMind.RankedEvidence]) -> Result {
+        func plain(_ headline: String, _ explanation: String)
+            -> Result {
+            Result(headline: headline, explanation: explanation,
+                   primary: [], more: [], evidenceIDs: [])
+        }
+        if incident.searchQuery.isEmpty {
+            return plain(
+                "يا شيخ، وصفك ما سمى الفعل، فلا حكم عندي على «\(incident.person)» من جملة مبهمة.",
+                "قل لي بالضبط شنو فعل أو قال بلفظه كما صار، وهل كان قصداً أو خطأ أو جهلاً أو إكراهاً أو مزاحاً أو نقلاً عن غيره؟ من جوابك أبحث الفعل نفسه في كتبك وأحكم بلفظ سجله.")
+        }
+        let subjectTokens = LibraryStore.tokens(incident.searchQuery)
+            .filter { !verdictWords.contains($0) }
+        let subjectForms = PrivateBrain.queryGroups(subjectTokens)
+            .flatMap { $0 }
+        let queryValue = LibraryStore.normalized(
+            incident.searchQuery + " حكمه كافر")
+        guard let verdict = bestVerdict(
+            ranked: ranked, subjectForms: subjectForms,
+            queryValue: queryValue) else {
+            return plain(
+                "يا شيخ، لم أجد في مكتبتك سجلاً حاسماً بلفظ صريح في «\(incident.act)»، فلن أخترع حكماً على «\(incident.person)».",
+                "إن كان للفعل لفظ آخر في الكتب أو تفصيل حاسم في الواقعة لم تذكره فاذكره، وأبحث به نفسه؛ وصفك وحده ليس دليلاً دينياً ولا ثبوتاً خارجياً.")
+        }
+        let shown = excerpted(verdict.passage,
+                              subjectForms: subjectForms,
+                              verdictPhrase: verdict.phrase)
+        let recordWords = Set(SheikhDialogue.words(
+            QuranText.searchNormalized(verdict.passage.text)))
+        let actLabel: String
+        let doerLabel: String
+        switch verdict.kind {
+        case "kufr":
+            actLabel = "كفر"
+            doerLabel = "كافر بهذا الوصف"
+        case "haram", "hadd":
+            actLabel = verdict.kind == "hadd"
+                ? "محرم فيه حد ثابت بلفظ السجل" : "معصية حرام"
+            doerLabel = recordWords.contains("فاسق")
+                ? "عاصٍ، والسجل سماه فاسقاً بلفظه"
+                : "عاصٍ بهذا الفعل، ولا أسميه كافراً ولا فاسقاً بلفظ لم يقله هذا السجل"
+        case "notKufr":
+            actLabel = "ليس كفراً"
+            doerLabel = "لا يكفر بهذا وحده"
+        case "wajib":
+            actLabel = "واجب"
+            doerLabel = "مطالب به بحسب السجل"
+        case "halal", "notHaram":
+            actLabel = "ليس حراماً"
+            doerLabel = "لا يؤاخذ بهذا وحده بحسب السجل"
+        case "bidah":
+            actLabel = "بدعة"
+            doerLabel = "فاعل بدعة بهذا الوصف بحسب السجل"
+        case "makruh":
+            actLabel = "مكروه"
+            doerLabel = "فاعل مكروه لا كافر بهذا السجل"
+        default:
+            actLabel = "محسوم بلفظ «\(verdict.phrase)»"
+            doerLabel = "حكمه حكم هذا اللفظ في السجل"
+        }
+        var headline = "يا شيخ، «\(incident.act)» \(actLabel) بحسب سجل كتبك بلفظه «\(verdict.phrase)»"
+        if verdict.conditioned {
+            if let qualifier = verdict.qualifier {
+                headline += " بقيده في النص: «\(qualifier)»"
+            } else {
+                headline += " بشرط النص وقيده كما في المرفق"
+            }
+            headline += "، لا إطلاقاً بلا قيده"
+        }
+        headline += "."
+        let barriers = incident.circumstances.filter {
+            $0 != .hypothetical && $0 != .quoting
+        }
+        let application: String
+        if incident.circumstances.contains(.quoting) {
+            application = "ووصفك أنه ينقل عن غيره، فهذا حكم المنقول لا حكم على «\(incident.person)» الناقل؛ لا ينسب إليه قول غيره."
+        } else if !barriers.isEmpty {
+            let labels = barriers.map { $0.label }
+                .joined(separator: " و")
+            application = "وذكرت في وصفك \(labels)، وهو ظرف حاسم: لا أنزل الحكم على «\(incident.person)» من هذا السجل وحده حتى يثبت الوصف ويقاس ظرفه إلى قيود السجل ونص يذكره، فقل لي تفصيله إن أردت التنزيل."
+        } else if verdict.conditioned {
+            application = "وإن ثبت أن «\(incident.person)» فعل ذلك كما وصفت وتوفر قيد السجل نفسه ولم يوجد مانع، فهو \(doerLabel)؛ وإن لم يتوفر القيد لم يدخل في هذا الحكم بهذا السجل."
+        } else {
+            application = "وإن ثبت أن «\(incident.person)» فعل ذلك كما وصفت واستوفى قيود السجل ولم يوجد مانع مذكور، فهو \(doerLabel). وصفك فرضٌ منك لا ثبوت خارجي عندي."
+        }
+        let reference = "الدليل: «\(shown.text)» — \(verdict.passage.bookTitle)، \(verdict.passage.locator)"
+            + (verdict.passage.provisional
+                ? " (نص رقمي مؤقت غير مدقق)." : ".")
+        let more = ranked.map { $0.passage }
+            .filter { $0.id != shown.id }
+            .prefix(6)
+            .map { excerpted($0, subjectForms: subjectForms,
+                             verdictPhrase: verdict.phrase) }
+        return Result(headline: headline,
+                      explanation: reference + "\n" + application,
+                      primary: [shown], more: Array(more),
+                      evidenceIDs: [shown.id])
     }
 
 }

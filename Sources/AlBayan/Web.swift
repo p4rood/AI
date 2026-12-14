@@ -1,6 +1,8 @@
 import Combine
 import Foundation
 import SwiftUI
+import UIKit
+import Vision
 import WebKit
 
 // MARK: - الويب المعزول للوقائع والأشخاص (Tavily keyless)
@@ -188,6 +190,18 @@ final class ExternalStore: ObservableObject {
     @Published private(set) var status: String?
     @Published private(set) var isSearching = false
     @Published var browserURL: URL?
+    /// آخر استعلام واقعي، لترتيب مقاطع صفحات المتصفح به.
+    private(set) var lastQuery = ""
+    /// نافذة المتصفح الظاهرة الواحدة، تُبنى عند أول حاجة لا
+    /// عند إقلاع التطبيق. API الدمج لغير هذه الشاشة:
+    /// openResultsInBrowser(_:query:limit:) وopenInBrowser.
+    private var browserSession: SheikhBrowserSession?
+    var browser: SheikhBrowserSession {
+        if let browserSession { return browserSession }
+        let made = SheikhBrowserSession()
+        browserSession = made
+        return made
+    }
 
     private var directory: URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -214,13 +228,82 @@ final class ExternalStore: ObservableObject {
 
     /// حذف المخزن الخارجي كله لا يغيّر أي جواب ديني، لأنه لا يلتقي بالكتب.
     func clearExternal() {
+        browserSession?.close()
         records = []
         lastRecords = []
         try? FileManager.default.removeItem(at: recordsURL)
         status = "حُذف المخزن الخارجي كله. كتبك وأجوبتها لم تتغير."
     }
 
-    func openBrowser(_ url: URL) { browserURL = url }
+    /// «اعرض هنا» من أي شاشة: النافذة الظاهرة نفسها تفتح
+    /// الصفحة العامة وتستخرجها، والمرفوض يُصرَّح به فيها.
+    func openBrowser(_ url: URL) {
+        browserURL = url
+        browser.open(urlString: url.absoluteString, query: lastQuery,
+                     into: self)
+    }
+
+    /// API دمج: فتح روابط نتائج Tavily العامة ظاهراً واستخراجها
+    /// إلى هذا المخزن المعزول، حتى ثلاث صفحات. يستدعيه Control
+    /// بعد searchExternal إن أراد النافذة من المحادثة أيضاً؛
+    /// شاشة الويب تستدعيه تلقائياً بعد بحثها.
+    func openResultsInBrowser(_ records: [ExternalRecord], query: String,
+                              limit: Int = SheikhBrowserPolicy.maxPages) {
+        browser.openResults(records, query: query, into: self, limit: limit)
+    }
+
+    func openInBrowser(urlString: String, title: String = "",
+                       query: String = "") {
+        browser.open(urlString: urlString, title: title,
+                     query: query.isEmpty ? lastQuery : query, into: self)
+    }
+
+    /// صفحة استخرجها المتصفح الظاهر تدخل نتائج الجلسة والمخزن
+    /// الخارجي المعزول وحدهما: تحل محل سجل صفحتها إن كان نصها
+    /// أطول من قراءة Tavily، وإلا بقيت قراءته. النص للجلسة،
+    /// والمحفوظ دائماً عنوان المصدر ورابطه وتاريخه فقط كما
+    /// البحث، فلا قاعدة ويب دائمة ولا مساس بالكتب.
+    func absorbBrowserPage(_ rawPage: BrowserDOMPage, urlString: String,
+                           query: String, usedOCR: Bool) {
+        var page = rawPage
+        let text = page.text ?? ""
+        guard !text.isEmpty else { return }
+        let key = Self.canonicalURLKey(urlString)
+        let index = lastRecords.firstIndex {
+            Self.canonicalURLKey($0.urlString) == key
+        }
+        if let index {
+            if page.published == nil {
+                page.published = lastRecords[index].publishedDate
+            }
+            if (page.title ?? "").isEmpty {
+                page.title = lastRecords[index].title
+            }
+        }
+        let snippet = query.isEmpty
+            ? String(Self.cleaned(text).prefix(900))
+            : Self.bestPassages(from: text, query: query)
+        let record = SheikhBrowserPolicy.externalRecord(
+            page: page, urlString: urlString, query: query,
+            usedOCR: usedOCR, snippet: snippet, fetchedAt: Date())
+        if let index {
+            if text.count > (lastRecords[index].fullText ?? "").count {
+                lastRecords[index] = record
+            }
+        } else {
+            lastRecords.append(record)
+        }
+        let metadata = ExternalRecord(
+            id: record.id, query: record.query, title: record.title,
+            snippet: "", urlString: record.urlString,
+            sourceLabel: record.sourceLabel, fetchedAt: record.fetchedAt,
+            publishedDate: record.publishedDate, extracted: true)
+        records = [metadata] + records.filter {
+            Self.canonicalURLKey($0.urlString) != key
+        }
+        records = Array(records.prefix(200))
+        persist()
+    }
 
     private static func isExcludedHost(_ urlString: String) -> Bool {
         guard let host = URL(string: urlString)?.host?.lowercased() else { return true }
@@ -397,6 +480,7 @@ final class ExternalStore: ObservableObject {
             outcome.failures.append("الاستعلام فارغ")
             return outcome
         }
+        lastQuery = trimmed
         let queries = deep
             ? Array((customVariants ?? Self.queryVariants(for: trimmed))
                 .prefix(customVariants == nil ? 3 : 5))
@@ -439,7 +523,7 @@ final class ExternalStore: ObservableObject {
         let readCount = min(deep ? 6 : 4, ranked.count)
         if readCount > 0 {
             onPhase?(.reading)
-            outcome.searched.append("Tavily قراءةً لأهم \(readCount) صفحات")
+            outcome.searched.append("Tavily قراءةً لأهم \(SheikhEntityPolicy.counted(readCount, one: "صفحة واحدة", two: "صفحتين", few: "صفحات", many: "صفحةً", hundred: "صفحة"))")
             do {
                 extractedText = try await tavilyExtract(
                     urls: ranked.prefix(readCount).map(\.url), query: trimmed)
@@ -482,7 +566,7 @@ final class ExternalStore: ObservableObject {
             }
             if !followed.isEmpty {
                 outcome.searched.append(
-                    "تتبع \(followed.count) رابطاً مرتبطاً من الصفحات المقروءة وقراءته")
+                    "تتبع وقراءة \(SheikhEntityPolicy.counted(followed.count, one: "رابط واحد مرتبط", two: "رابطين مرتبطين", few: "روابط مرتبطة", many: "رابطاً مرتبطاً", hundred: "رابط مرتبط")) من الصفحات المقروءة")
                 do {
                     let pages = try await tavilyExtract(
                         urls: followed.map(\.url), query: trimmed)
@@ -523,7 +607,7 @@ final class ExternalStore: ObservableObject {
         }
         status = outcome.records.isEmpty
             ? "بحثت في Tavily ولم أجد نتيجة كافية. هذا لا يعني عدم الوجود."
-            : "بحثت بـ\(queries.count) استعلاماً وقرأت عبر Tavily بلا مفتاح. الاستعلامات وروابط النتائج وحدها ذهبت إليه، لا كتبك ولا محادثتك."
+            : "أجريت \(SheikhEntityPolicy.counted(queries.count, one: "استعلاماً واحداً", two: "استعلامين", few: "استعلامات", many: "استعلاماً", hundred: "استعلام")) وقرأت عبر Tavily بلا مفتاح. الاستعلامات وروابط النتائج وحدها ذهبت إليه، لا كتبك ولا محادثتك."
         return outcome
     }
 
@@ -1053,6 +1137,778 @@ struct YouTubePlayerView: View {
     }
 }
 
+// MARK: - متصفح ظاهر يفتح مصادر Tavily ويستخرج نصها
+//
+// البحث يبقى Tavily الرسمي القائم وحده؛ هذه النافذة الظاهرة
+// أمام المستخدم تفتح روابط نتائجه العامة صفحةً صفحة (حتى
+// ثلاث)، وتستخرج بعد اكتمال التحميل نص DOM الظاهر وروابطه
+// وتاريخ نشره إن ظهر في meta، وOCR بلقطة الشاشة عند قلة نص
+// DOM وحده. المستخرج يدخل المخزن الخارجي المعزول ونتائج
+// الجلسة بمصدره ورابطه وتاريخه، لا الكتب الدينية ولا دليلاً.
+// حدود صارمة في الكود لا في الكلام: http/https عام فقط، لا
+// ويكيبيديا ولا ويكي بيانات، لا استخراج YouTube، لا دخول ولا
+// حساب ولا شراء، لا محرك بحث مكشوط، لا حذف كوكيز، ولا تجاوز
+// CAPTCHA أو paywall أو حظر أو سقف؛ صفحة التحقق أو الدخول أو
+// رد 403/429 تُترك ويُصرَّح بها، ونتائج Tavily تبقى كما هي.
+
+/// نتيجة DOM خام كما يعيدها سكربت الصفحة JSON، بأنواع بسيطة.
+struct BrowserDOMPage: Decodable, Equatable {
+    var title: String?
+    var text: String?
+    var links: [String]?
+    var published: String?
+    var hasPassword: Bool?
+    var hasCaptcha: Bool?
+}
+
+/// صفحة استُخرجت في جلسة المتصفح الظاهرة، بمصدرها وطريقتها.
+struct BrowserExtractedPage: Identifiable {
+    let id = UUID()
+    let title: String
+    let urlString: String
+    let text: String
+    let links: [String]
+    let published: String?
+    let usedOCR: Bool
+    let fetchedAt: Date
+}
+
+/// منطق نقي بلا WebKit: تصفية روابط وسقوف وكشف صفحات الدخول
+/// والتحقق وتحويل نتيجة DOM، حتى يُختبر وحده خارج الجهاز.
+enum SheikhBrowserPolicy {
+    static let maxPages = 3
+    static let maxTextCharacters = 30_000
+    static let maxLinks = 40
+    /// أقل من هذا نص DOM شحيح (صفحة صور أو رسم)، فيُجرَّب OCR.
+    static let minDOMCharacters = 280
+    static let pageTimeoutSeconds = 25
+
+    private static func hostMatches(_ host: String, _ domain: String) -> Bool {
+        host == domain || host.hasSuffix("." + domain)
+    }
+
+    /// نطاقات لا تُفتح في أي إطار: ويكي، وYouTube الذي مكانه
+    /// مشغله الرسمي وحده لا استخراج متصفح.
+    static func isExcludedHost(_ host: String) -> Bool {
+        let excluded = ["wikipedia.org", "wikidata.org", "youtube.com",
+                        "youtu.be", "youtube-nocookie.com"]
+        return excluded.contains { hostMatches(host, $0) }
+    }
+
+    /// سبب رفض رابط صفحة، أو nil إن كان صفحة عامة مسموحة.
+    static func rejectionReason(_ urlString: String) -> String? {
+        let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let parts = URLComponents(string: trimmed),
+              let scheme = parts.scheme?.lowercased(),
+              let host = parts.host?.lowercased(), !host.isEmpty else {
+            return "رابط غير صالح"
+        }
+        guard scheme == "http" || scheme == "https" else {
+            return "ليس صفحة ويب عامة http/https"
+        }
+        if parts.user != nil || parts.password != nil {
+            return "رابط فيه بيانات دخول"
+        }
+        if hostMatches(host, "wikipedia.org") || hostMatches(host, "wikidata.org") {
+            return "ويكيبيديا/ويكي بيانات مستبعدة عندنا"
+        }
+        if hostMatches(host, "youtube.com") || hostMatches(host, "youtu.be")
+            || hostMatches(host, "youtube-nocookie.com") {
+            return "YouTube لا يُستخرج؛ مكانه مشغله الرسمي فقط"
+        }
+        let path = parts.path.lowercased()
+        // لا محرك بحث مكشوط: البحث Tavily الرسمي، والنافذة لمصادره.
+        let searchHosts = ["duckduckgo.com", "search.brave.com",
+                           "search.yahoo.com", "startpage.com"]
+        if searchHosts.contains(where: { hostMatches(host, $0) })
+            || (host.contains("google.") && path.hasPrefix("/search"))
+            || (hostMatches(host, "bing.com") && path.hasPrefix("/search"))
+            || (host.contains("yandex.") && path.hasPrefix("/search"))
+            || (hostMatches(host, "baidu.com") && path.hasPrefix("/s")) {
+            return "محرك بحث لا يُكشط؛ البحث عبر Tavily الرسمي"
+        }
+        let segments = path.split(separator: "/").map(String.init)
+        let accountSegments: Set<String> = [
+            "login", "signin", "sign-in", "log-in", "signup", "sign-up",
+            "checkout", "oauth", "sso", "auth", "register",
+            "password-reset", "reset-password", "wp-login.php"]
+        if segments.contains(where: { accountSegments.contains($0) }) {
+            return "صفحة دخول أو حساب أو شراء، لا أفتحها"
+        }
+        return nil
+    }
+
+    /// سياسة تنقّل فعلي: الإطار الرئيسي بالرفض الكامل، والإطار
+    /// الفرعي (إعلان/تضمين) http/https أو فارغ داخلي، بلا ويكي
+    /// ولا YouTube مضمّن يُستخرج من وراء الصفحة.
+    static func navigationRejection(_ urlString: String,
+                                    isMainFrame: Bool) -> String? {
+        if isMainFrame { return rejectionReason(urlString) }
+        let lower = urlString.lowercased()
+        if lower.hasPrefix("about:") || lower.hasPrefix("data:")
+            || lower.hasPrefix("blob:") {
+            return nil
+        }
+        guard let parts = URLComponents(string: urlString),
+              let scheme = parts.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = parts.host?.lowercased() else {
+            return "إطار فرعي غير ويب عام"
+        }
+        return isExcludedHost(host) ? "إطار ويكي أو YouTube مستبعد" : nil
+    }
+
+    /// صفحة تحقق أو دخول أو paywall ظهرت بعد التحميل: تُترك
+    /// ويُصرَّح، لا تُتجاوز. كلمة «captcha» في مقال أو صندوق
+    /// دخول جانبي في صفحة ممتلئة لا يعدّان صفحة تحقق؛ الحسم
+    /// بعبارة صريحة، أو عنصر تحقق/كلمة سر ظاهرة في نص شحيح.
+    static func blockReason(title: String, text: String,
+                            hasPassword: Bool, hasCaptcha: Bool) -> String? {
+        let titleLower = title.lowercased()
+        let all = (title + "\n" + text).lowercased()
+        let titleBlocks = ["just a moment", "attention required",
+                           "access denied", "403 forbidden",
+                           "are you a robot"]
+        if titleBlocks.contains(where: { titleLower.contains($0) }) {
+            return "صفحة حظر أو تحقق من الموقع"
+        }
+        let captchaPhrases = [
+            "verify you are human", "verify that you are human",
+            "are you a robot", "i'm not a robot", "i am not a robot",
+            "checking your browser", "complete the captcha",
+            "solve the captcha",
+            "enable javascript and cookies to continue",
+            "أثبت أنك لست روبوت", "التحقق من أنك إنسان",
+            "تحقق من أنك إنسان"]
+        if captchaPhrases.contains(where: { all.contains($0) }) {
+            return "صفحة تحقق CAPTCHA، لا أتجاوزها"
+        }
+        let sparse = text.count < 2_500
+        if hasCaptcha && sparse {
+            return "ظهر عنصر تحقق CAPTCHA، لا أتجاوزه"
+        }
+        let loginTitle = ["login", "sign in", "تسجيل الدخول", "دخول الحساب"]
+            .contains { titleLower.contains($0) }
+        if hasPassword && (sparse || loginTitle) {
+            return "صفحة تسجيل دخول، لا أدخل حساباً"
+        }
+        let paywall = ["subscribe to continue reading", "subscribe to read",
+                       "for subscribers only",
+                       "this article is for subscribers",
+                       "اشترك لمتابعة القراءة", "للمشتركين فقط",
+                       "محتوى خاص بالمشتركين"]
+        if sparse && paywall.contains(where: { all.contains($0) }) {
+            return "محتوى خلف اشتراك مدفوع، لا أتجاوزه"
+        }
+        return nil
+    }
+
+    /// روابط DOM: عامة مسموحة فقط، بلا جزء بعد #، بلا تكرار، بسقف.
+    static func cleanLinks(_ raw: [String]) -> [String] {
+        var seen = Set<String>()
+        var links: [String] = []
+        for item in raw {
+            if links.count >= maxLinks { break }
+            let trimmed = item.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard rejectionReason(trimmed) == nil,
+                  var parts = URLComponents(string: trimmed) else { continue }
+            parts.fragment = nil
+            guard let cleaned = parts.string,
+                  seen.insert(cleaned).inserted else { continue }
+            links.append(cleaned)
+        }
+        return links
+    }
+
+    /// فك JSON الصفحة وتطبيق السقوف كلها هنا، لا ثقة بسكربت وحده.
+    static func parseDOM(_ json: String) -> BrowserDOMPage? {
+        guard let data = json.data(using: .utf8),
+              let raw = try? JSONDecoder().decode(BrowserDOMPage.self, from: data)
+        else { return nil }
+        var page = BrowserDOMPage()
+        page.title = String((raw.title ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines).prefix(300))
+        page.text = String((raw.text ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .prefix(maxTextCharacters))
+        page.links = cleanLinks(raw.links ?? [])
+        let published = (raw.published ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        page.published = published.isEmpty ? nil : String(published.prefix(60))
+        page.hasPassword = raw.hasPassword ?? false
+        page.hasCaptcha = raw.hasCaptcha ?? false
+        return page
+    }
+
+    /// نتائج Tavily الصالحة للفتح الظاهر: عامة، بلا تكرار، بسقف صفحات.
+    static func eligibleRecords(_ records: [ExternalRecord],
+                                limit: Int) -> [ExternalRecord] {
+        let cap = min(max(limit, 0), maxPages)
+        var seen = Set<String>()
+        var picked: [ExternalRecord] = []
+        for record in records {
+            if picked.count >= cap { break }
+            guard rejectionReason(record.urlString) == nil,
+                  seen.insert(record.urlString).inserted else { continue }
+            picked.append(record)
+        }
+        return picked
+    }
+
+    /// تحويل صفحة مستخرجة إلى سجل خارجي معزول بمصدره وطريقته.
+    static func externalRecord(page: BrowserDOMPage, urlString: String,
+                               query: String, usedOCR: Bool, snippet: String,
+                               fetchedAt: Date) -> ExternalRecord {
+        let title = (page.title ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let host = URL(string: urlString)?.host ?? urlString
+        return ExternalRecord(
+            id: UUID(), query: query,
+            title: title.isEmpty ? host : title,
+            snippet: snippet, urlString: urlString,
+            sourceLabel: usedOCR
+                ? "متصفح ظاهر — OCR من لقطة الصفحة"
+                : "متصفح ظاهر — نص الصفحة DOM",
+            fetchedAt: fetchedAt, publishedDate: page.published,
+            extracted: true,
+            fullText: String((page.text ?? "").prefix(maxTextCharacters)))
+    }
+}
+
+/// جلسة متصفح ظاهرة واحدة تملك WKWebView واحداً: عنوان ورابط
+/// وحالة وتقدم وإلغاء، وفتح متسلسل بسقف صفحات ومهلة لكل صفحة.
+/// بلا continuations أصلاً؛ مفوّض التنقّل وإكمالات WebKit
+/// ورقم جيل يلغي كل رد متأخر، فلا استئناف مرتين ولا تعليق.
+@MainActor
+final class SheikhBrowserSession: NSObject, ObservableObject,
+                                  WKNavigationDelegate {
+    @Published private(set) var isVisible = false
+    @Published private(set) var isWorking = false
+    @Published private(set) var status: String?
+    @Published private(set) var currentTitle = ""
+    @Published private(set) var currentURLString = ""
+    @Published private(set) var loadProgress: Double = 0
+    @Published private(set) var pageNumber = 0
+    @Published private(set) var pageTotal = 0
+    @Published private(set) var extractedPages: [BrowserExtractedPage] = []
+    @Published private(set) var notes: [String] = []
+
+    let webView: WKWebView
+    private weak var store: ExternalStore?
+    private var query = ""
+    private var queue: [Item] = []
+    private var current: Item?
+    private var currentNavigation: WKNavigation?
+    private var generation = 0
+    private var runExtracted = 0
+    private var timeoutTask: Task<Void, Never>?
+    private var progressObservation: NSKeyValueObservation?
+
+    private struct Item {
+        let urlString: String
+        let title: String
+    }
+
+    override init() {
+        let configuration = WKWebViewConfiguration()
+        configuration.allowsInlineMediaPlayback = true
+        configuration.mediaTypesRequiringUserActionForPlayback = .all
+        webView = WKWebView(
+            frame: CGRect(x: 0, y: 0, width: 900, height: 620),
+            configuration: configuration)
+        super.init()
+        webView.allowsBackForwardNavigationGestures = true
+        webView.navigationDelegate = self
+        progressObservation = webView.observe(\.estimatedProgress,
+                                              options: [.new]) { [weak self] _, change in
+            let value = change.newValue ?? 0
+            Task { @MainActor in self?.loadProgress = value }
+        }
+    }
+
+    /// فتح روابط نتائج Tavily العامة تلقائياً أمام المستخدم.
+    func openResults(_ records: [ExternalRecord], query: String,
+                     into store: ExternalStore,
+                     limit: Int = SheikhBrowserPolicy.maxPages) {
+        let picked = SheikhBrowserPolicy.eligibleRecords(records, limit: limit)
+        guard !picked.isEmpty else {
+            isVisible = true
+            status = "لا رابط صفحة عامة صالح للفتح في النتائج (ويكي وYouTube والدخول مستبعدة). نتائج Tavily باقية كما هي."
+            return
+        }
+        start(items: picked.map { Item(urlString: $0.urlString, title: $0.title) },
+              query: query, store: store)
+    }
+
+    /// فتح صفحة عامة واحدة واستخراجها؛ المرفوض يُصرَّح به ولا يُفتح.
+    func open(urlString: String, title: String = "", query: String,
+              into store: ExternalStore) {
+        if let reason = SheikhBrowserPolicy.rejectionReason(urlString) {
+            isVisible = true
+            status = "لم أفتح الرابط: \(reason). نتائج Tavily باقية كما هي."
+            return
+        }
+        start(items: [Item(urlString: urlString, title: title)],
+              query: query, store: store)
+    }
+
+    /// رابط من روابط صفحة مستخرجة نقره المستخدم بنفسه.
+    func openLink(_ urlString: String) {
+        guard let store else { return }
+        open(urlString: urlString, query: query, into: store)
+    }
+
+    func stop() {
+        generation += 1
+        timeoutTask?.cancel()
+        timeoutTask = nil
+        queue = []
+        current = nil
+        currentNavigation = nil
+        isWorking = false
+        webView.stopLoading()
+        status = "أوقفت المتصفح بأمرك. ما استُخرج ونتائج Tavily باقية."
+    }
+
+    func close() {
+        stop()
+        isVisible = false
+    }
+
+    private func start(items: [Item], query: String, store: ExternalStore) {
+        generation += 1
+        timeoutTask?.cancel()
+        webView.stopLoading()
+        self.store = store
+        self.query = query
+        queue = items
+        current = nil
+        currentNavigation = nil
+        extractedPages = []
+        notes = []
+        runExtracted = 0
+        pageNumber = 0
+        pageTotal = items.count
+        isVisible = true
+        isWorking = true
+        advance()
+    }
+
+    private func advance() {
+        timeoutTask?.cancel()
+        timeoutTask = nil
+        generation += 1
+        currentNavigation = nil
+        guard !queue.isEmpty else {
+            current = nil
+            isWorking = false
+            loadProgress = 0
+            status = "انتهى المتصفح الظاهر: استخرجت \(runExtracted) من \(pageTotal) صفحة إلى المخزن الخارجي المعزول، ونتائج Tavily باقية. الدين من كتبك وحدها."
+            return
+        }
+        let item = queue.removeFirst()
+        current = item
+        pageNumber = pageTotal - queue.count
+        currentTitle = item.title
+        currentURLString = item.urlString
+        loadProgress = 0
+        status = "أفتح أمامك الصفحة \(pageNumber) من \(pageTotal): \(item.title.isEmpty ? item.urlString : item.title)"
+        guard let url = URL(string: item.urlString) else {
+            notes.append("رابط غير صالح تُرك: \(item.urlString)")
+            advance()
+            return
+        }
+        currentNavigation = webView.load(URLRequest(
+            url: url,
+            timeoutInterval: TimeInterval(SheikhBrowserPolicy.pageTimeoutSeconds)))
+        scheduleTimeout()
+    }
+
+    private func scheduleTimeout() {
+        let expected = generation
+        timeoutTask = Task { @MainActor in
+            try? await Task.sleep(
+                for: .seconds(SheikhBrowserPolicy.pageTimeoutSeconds))
+            guard !Task.isCancelled, self.generation == expected,
+                  let item = self.current else { return }
+            self.notes.append("انتهت مهلة الصفحة فتُركت بلا إعادة طرق: \(item.urlString)")
+            self.webView.stopLoading()
+            self.advance()
+        }
+    }
+
+    private func isCurrent(_ navigation: WKNavigation!) -> Bool {
+        currentNavigation == nil || currentNavigation === navigation
+    }
+
+    /// صفحة حُجبت أثناء العمل (تحويل لدخول مثلاً): تُترك وتليها
+    /// غيرها؛ ونقرة مستخدم على ممنوع وهو خامل تُصرَّح فقط.
+    private func blockedNavigation(_ reason: String, urlString: String) {
+        if current == nil {
+            status = "لم أفتح الرابط: \(reason)."
+            return
+        }
+        notes.append("تُركت صفحة: \(reason) — \(urlString)")
+        let expected = generation
+        Task { @MainActor in
+            guard self.generation == expected, self.current != nil else { return }
+            self.advance()
+        }
+    }
+
+    /// نقر المستخدم رابطاً مسموحاً في النافذة الخاملة: تصير
+    /// صفحته الواحدة وتُستخرج بعد اكتمالها بالحدود نفسها.
+    private func beginUserNavigation(urlString: String) {
+        generation += 1
+        queue = []
+        current = Item(urlString: urlString, title: "")
+        currentNavigation = nil
+        pageNumber = 1
+        pageTotal = 1
+        runExtracted = 0
+        currentTitle = ""
+        currentURLString = urlString
+        isWorking = true
+        status = "أفتح الرابط الذي نقرته وأستخرج نصه العام."
+        scheduleTimeout()
+    }
+
+    // MARK: WKNavigationDelegate
+
+    func webView(_ webView: WKWebView,
+                 decidePolicyFor navigationAction: WKNavigationAction,
+                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        guard let url = navigationAction.request.url else {
+            decisionHandler(.cancel)
+            return
+        }
+        let isMain = navigationAction.targetFrame?.isMainFrame ?? true
+        if let reason = SheikhBrowserPolicy.navigationRejection(
+            url.absoluteString, isMainFrame: isMain) {
+            decisionHandler(.cancel)
+            if isMain { blockedNavigation(reason, urlString: url.absoluteString) }
+            return
+        }
+        // لا إرسال نماذج أصلاً: لا دخول ولا شراء ولا بحث موقع.
+        if isMain, navigationAction.navigationType == .formSubmitted
+            || navigationAction.navigationType == .formResubmitted {
+            decisionHandler(.cancel)
+            blockedNavigation("إرسال نموذج لا أفعله",
+                              urlString: url.absoluteString)
+            return
+        }
+        if isMain, current == nil, store != nil,
+           navigationAction.navigationType == .linkActivated
+            || navigationAction.navigationType == .backForward {
+            beginUserNavigation(urlString: url.absoluteString)
+        }
+        decisionHandler(.allow)
+    }
+
+    func webView(_ webView: WKWebView,
+                 decidePolicyFor navigationResponse: WKNavigationResponse,
+                 decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+        if navigationResponse.isForMainFrame,
+           let http = navigationResponse.response as? HTTPURLResponse,
+           http.statusCode >= 400 {
+            decisionHandler(.cancel)
+            // حظر أو سقف أو خطأ موقع: صراحة وترك، لا إعادة ولا تجاوز.
+            blockedNavigation(
+                "رد الموقع \(http.statusCode) ولن أتجاوز حظره أو سقفه",
+                urlString: http.url?.absoluteString ?? currentURLString)
+            return
+        }
+        decisionHandler(.allow)
+    }
+
+    func webView(_ webView: WKWebView,
+                 didStartProvisionalNavigation navigation: WKNavigation!) {
+        if currentNavigation == nil { currentNavigation = navigation }
+    }
+
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        guard isCurrent(navigation) else { return }
+        if let url = webView.url { currentURLString = url.absoluteString }
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard isCurrent(navigation), current != nil else { return }
+        if let url = webView.url { currentURLString = url.absoluteString }
+        if let title = webView.title, !title.isEmpty { currentTitle = title }
+        status = "اكتمل تحميل الصفحة \(pageNumber) من \(pageTotal)؛ أستخرج نصها الظاهر وروابطها."
+        let expected = generation
+        // مهلة قصيرة ليرسم الموقع محتواه، داخل مهلة الصفحة نفسها.
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(700))
+            guard self.generation == expected, self.current != nil else { return }
+            self.extractDOM(generation: expected)
+        }
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!,
+                 withError error: Error) {
+        navigationFailed(navigation, error: error)
+    }
+
+    func webView(_ webView: WKWebView,
+                 didFailProvisionalNavigation navigation: WKNavigation!,
+                 withError error: Error) {
+        navigationFailed(navigation, error: error)
+    }
+
+    private func navigationFailed(_ navigation: WKNavigation!, error: Error) {
+        guard isCurrent(navigation), let item = current else { return }
+        // إلغاء مقصود (إيقاف/مهلة/سياسة) تولّاه صاحبه أصلاً.
+        if (error as NSError).code == NSURLErrorCancelled { return }
+        notes.append("تعذّر فتح صفحة: \(error.localizedDescription) — \(item.urlString)")
+        advance()
+    }
+
+    // MARK: استخراج DOM ثم OCR عند الشحّ وحده
+
+    /// نص ظاهر فقط (innerText) لا HTML خفي ولا نصوص سكربت،
+    /// وروابط مطلقة، وتاريخ meta إن ظهر، وعلامتا دخول/تحقق
+    /// ظاهرتان فعلاً في الشاشة لا مخفيتان في القوالب.
+    private static let domScript = """
+    (function() {
+      function visible(el) {
+        return !!el && el.getClientRects().length > 0;
+      }
+      var meta = document.querySelector(
+        'meta[property="article:published_time"],' +
+        'meta[name="date"],meta[name="pubdate"],' +
+        'meta[itemprop="datePublished"]');
+      var time = document.querySelector('time[datetime]');
+      var published = '';
+      if (meta && meta.content) { published = meta.content; }
+      else if (time) { published = time.getAttribute('datetime') || ''; }
+      var captcha = document.querySelectorAll(
+        'iframe[src*="recaptcha"],iframe[src*="hcaptcha"],' +
+        'iframe[src*="challenges.cloudflare"],.g-recaptcha,' +
+        '.h-captcha,.cf-turnstile');
+      var hasCaptcha = false;
+      for (var i = 0; i < captcha.length; i++) {
+        if (visible(captcha[i])) { hasCaptcha = true; }
+      }
+      var passwords = document.querySelectorAll('input[type="password"]');
+      var hasPassword = false;
+      for (var j = 0; j < passwords.length; j++) {
+        if (visible(passwords[j])) { hasPassword = true; }
+      }
+      var links = [];
+      for (var k = 0; k < document.links.length && links.length < 160; k++) {
+        var href = document.links[k].href || '';
+        if (href.indexOf('http://') === 0 || href.indexOf('https://') === 0) {
+          links.push(href);
+        }
+      }
+      return JSON.stringify({
+        title: document.title || '',
+        text: document.body ? (document.body.innerText || '').slice(0, 30000) : '',
+        links: links,
+        published: published,
+        hasPassword: hasPassword,
+        hasCaptcha: hasCaptcha
+      });
+    })()
+    """
+
+    private func extractDOM(generation expected: Int) {
+        webView.evaluateJavaScript(Self.domScript) { [weak self] value, error in
+            let json = value as? String
+            let message = error?.localizedDescription
+            Task { @MainActor in
+                self?.handleDOM(json: json, errorMessage: message,
+                                generation: expected)
+            }
+        }
+    }
+
+    private func handleDOM(json: String?, errorMessage: String?,
+                           generation expected: Int) {
+        guard generation == expected, let item = current else { return }
+        let finalURL = webView.url?.absoluteString ?? item.urlString
+        if let reason = SheikhBrowserPolicy.rejectionReason(finalURL) {
+            notes.append("تُركت صفحة بعد تحويلها: \(reason) — \(finalURL)")
+            advance()
+            return
+        }
+        guard let json, let page = SheikhBrowserPolicy.parseDOM(json) else {
+            notes.append("تعذّر استخراج نص الصفحة\(errorMessage.map { ": \($0)" } ?? "") — \(finalURL)")
+            advance()
+            return
+        }
+        if let reason = SheikhBrowserPolicy.blockReason(
+            title: page.title ?? "", text: page.text ?? "",
+            hasPassword: page.hasPassword ?? false,
+            hasCaptcha: page.hasCaptcha ?? false) {
+            notes.append("تُركت صفحة: \(reason) — \(finalURL)")
+            advance()
+            return
+        }
+        if (page.text ?? "").count >= SheikhBrowserPolicy.minDOMCharacters {
+            finish(page: page, urlString: finalURL, usedOCR: false)
+            return
+        }
+        // DOM شحيح وحده يستدعي OCR لقطة ظاهرة؛ بلا إطار حقيقي لا لقطة.
+        guard webView.bounds.width > 50, webView.bounds.height > 50 else {
+            finishOrNote(page: page, urlString: finalURL)
+            return
+        }
+        status = "نص الصفحة في DOM شحيح؛ أقرأ لقطتها الظاهرة بـOCR على الجهاز."
+        webView.takeSnapshot(with: nil) { [weak self] image, _ in
+            Task { @MainActor in
+                self?.handleSnapshot(image, page: page, urlString: finalURL,
+                                     generation: expected)
+            }
+        }
+    }
+
+    private func handleSnapshot(_ image: UIImage?, page: BrowserDOMPage,
+                                urlString: String, generation expected: Int) {
+        guard generation == expected, current != nil else { return }
+        var ocr = ""
+        if let cgImage = image?.cgImage {
+            ocr = Self.recognizeText(cgImage)
+        }
+        if ocr.count > (page.text ?? "").count, !ocr.isEmpty {
+            var filled = page
+            filled.text = ocr
+            finish(page: filled, urlString: urlString, usedOCR: true)
+        } else {
+            finishOrNote(page: page, urlString: urlString)
+        }
+    }
+
+    /// Vision على الجهاز كما في الفيديو: عربي/إنجليزي، أسطر
+    /// ظاهرة واثقة فقط. OCR قد يخطئ، فيوسم مصدره OCR صراحة
+    /// ولا يصير نصاً موثقاً ولا دليلاً.
+    private static func recognizeText(_ image: CGImage) -> String {
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .accurate
+        request.recognitionLanguages = ["ar-SA", "en-US"]
+        request.usesLanguageCorrection = true
+        let handler = VNImageRequestHandler(cgImage: image, options: [:])
+        try? handler.perform([request])
+        var lines: [String] = []
+        for observation in request.results ?? [] {
+            guard let best = observation.topCandidates(1).first,
+                  best.confidence > 0.35 else { continue }
+            let line = best.string.trimmingCharacters(in: .whitespaces)
+            if line.count >= 3, !lines.contains(line) {
+                lines.append(line)
+            }
+            if lines.count >= 160 { break }
+        }
+        return String(lines.joined(separator: "\n")
+            .prefix(SheikhBrowserPolicy.maxTextCharacters))
+    }
+
+    private func finishOrNote(page: BrowserDOMPage, urlString: String) {
+        if (page.text ?? "").isEmpty {
+            notes.append("لا نص ظاهر كافٍ في الصفحة ولا في لقطتها — \(urlString)")
+            advance()
+        } else {
+            finish(page: page, urlString: urlString, usedOCR: false)
+        }
+    }
+
+    private func finish(page: BrowserDOMPage, urlString: String, usedOCR: Bool) {
+        store?.absorbBrowserPage(page, urlString: urlString,
+                                 query: query, usedOCR: usedOCR)
+        let title = (page.title ?? "").isEmpty ? currentTitle : (page.title ?? "")
+        extractedPages.append(BrowserExtractedPage(
+            title: title.isEmpty ? urlString : title,
+            urlString: urlString, text: page.text ?? "",
+            links: page.links ?? [], published: page.published,
+            usedOCR: usedOCR, fetchedAt: Date()))
+        runExtracted += 1
+        advance()
+    }
+}
+
+/// نافذة الجلسة نفسها في SwiftUI، WKWebView واحد لا يتجدد.
+struct SheikhBrowserView: UIViewRepresentable {
+    let session: SheikhBrowserSession
+
+    func makeUIView(context: Context) -> WKWebView { session.webView }
+    func updateUIView(_ view: WKWebView, context: Context) {}
+}
+
+struct SheikhBrowserSection: View {
+    @ObservedObject var session: SheikhBrowserSession
+
+    var body: some View {
+        if session.isVisible {
+            Section("نافذة متصفح ظاهرة — مصادر Tavily العامة") {
+                if let status = session.status {
+                    Text(status).font(.caption)
+                }
+                if session.isWorking {
+                    ProgressView(value: min(max(session.loadProgress, 0), 1))
+                    Text("صفحة \(session.pageNumber) من \(session.pageTotal)")
+                        .font(.caption2).foregroundStyle(.secondary)
+                }
+                if !session.currentTitle.isEmpty {
+                    Text(session.currentTitle).font(.callout).lineLimit(2)
+                }
+                if !session.currentURLString.isEmpty {
+                    Text(session.currentURLString)
+                        .font(.caption2).foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+                SheikhBrowserView(session: session)
+                    .frame(height: 480)
+                HStack {
+                    if session.isWorking {
+                        Button("أوقف المتصفح", role: .destructive) {
+                            session.stop()
+                        }
+                    }
+                    Button("أغلق النافذة") { session.close() }
+                    if let url = URL(string: session.currentURLString),
+                       !session.currentURLString.isEmpty {
+                        Link("افتح خارج التطبيق", destination: url)
+                    }
+                }
+                .font(.caption)
+                Text("أبحث بـTavily الرسمي ثم أفتح مصادره العامة أمامك حتى ثلاث صفحات وأستخرج نصها الظاهر، وOCR عند شحّ النص وحده. لا ويكيبيديا ولا YouTube استخراجاً ولا دخول حساب ولا شراء، ولا أتجاوز CAPTCHA أو اشتراكاً مدفوعاً أو حظراً أو سقفاً ولا أحذف كوكيز؛ صفحة التحقق أو الدخول أتركها وأقولها. المستخرج وقائع معزولة بمصدرها، لا دليل دين.")
+                    .font(.caption).foregroundStyle(.secondary)
+                ForEach(session.notes, id: \.self) { note in
+                    Text(note).font(.caption).foregroundStyle(.secondary)
+                }
+                ForEach(session.extractedPages) { page in
+                    BrowserExtractedRow(page: page, session: session)
+                }
+            }
+        }
+    }
+}
+
+private struct BrowserExtractedRow: View {
+    let page: BrowserExtractedPage
+    let session: SheikhBrowserSession
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(page.title).bold().lineLimit(2)
+            Text("\(page.usedOCR ? "OCR من لقطة ظاهرة، قد يخطئ" : "نص DOM ظاهر") — \(page.text.count) حرفاً — \(page.fetchedAt.formatted(date: .abbreviated, time: .shortened))\(page.published.map { " — نشر المصدر: \($0)" } ?? "")")
+                .font(.caption2).foregroundStyle(.secondary)
+            Text(page.urlString)
+                .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+            Text(String(page.text.prefix(600))).font(.caption)
+            if !page.links.isEmpty {
+                Text("روابط عامة في الصفحة: \(page.links.count)، انقر ما شئت فتحه:")
+                    .font(.caption2).foregroundStyle(.secondary)
+                ForEach(Array(page.links.prefix(5)), id: \.self) { link in
+                    Button(link) { session.openLink(link) }
+                        .font(.caption2).lineLimit(1)
+                }
+            }
+        }
+    }
+}
+
 // MARK: - متصفح داخل التطبيق لفتح المصدر نفسه
 
 struct WebBrowserView: UIViewRepresentable {
@@ -1100,6 +1956,7 @@ struct ExternalWebView: View {
                 SheikhActivityView(model: model)
                 if let status = external.status { Text(status).font(.caption) }
             }
+            SheikhBrowserSection(session: external.browser)
             if !external.lastRecords.isEmpty {
                 Section("نتائج خارجية — وقائع فقط، ليست دليلاً دينياً") {
                     ForEach(external.lastRecords) { record in
@@ -1116,15 +1973,8 @@ struct ExternalWebView: View {
                     }
                 }
             }
-            if let url = external.browserURL {
-                Section("المصدر") {
-                    Text(url.absoluteString).font(.caption2).foregroundStyle(.secondary)
-                        .lineLimit(2)
-                    WebBrowserView(url: url)
-                        .frame(height: 460)
-                    Link("افتح خارج التطبيق", destination: url)
-                }
-            }
+            // المصدر يفتح في نافذة المتصفح الظاهرة أعلاه
+            // ويُستخرج، لا في عارض صامت ثانٍ.
             Section("المخزن الخارجي") {
                 Text("عناوين مصادر محفوظة: \(external.records.count) (بلا نصوص صفحات). حذفها لا يغيّر كتبك ولا أي جواب ديني.")
                     .font(.caption)
@@ -1141,7 +1991,14 @@ struct ExternalWebView: View {
         let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, !external.isSearching else { return }
         query = ""
-        Task { _ = await model.searchExternal(text) }
+        Task {
+            let outcome = await model.searchExternal(text)
+            // بحث Tavily الرسمي أولاً، ثم نافذة ظاهرة تفتح
+            // مصادره العامة وتستخرجها؛ فشلها لا يلغي نتائجه.
+            if !outcome.records.isEmpty {
+                external.openResultsInBrowser(outcome.records, query: text)
+            }
+        }
     }
 
     /// زر «ابحث في الكتب» في شريط الكيبورد: السؤال نفسه إلى كتب شيخ لا الويب.
@@ -1171,7 +2028,7 @@ struct ExternalWebView: View {
                     }
                 }
                 if let url = record.url {
-                    Button("اعرض هنا") { external.openBrowser(url) }
+                    Button("افتح واستخرج هنا") { external.openBrowser(url) }
                     Link("افتح المصدر", destination: url)
                 }
             }

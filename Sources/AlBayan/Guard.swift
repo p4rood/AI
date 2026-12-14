@@ -975,13 +975,40 @@ enum SheikhDoctrineGuard {
         let dated: Bool
     }
 
+    /// ملكية المصدر لا تثبت بكلمة في رابط أو نفيها أو انتحالها:
+    /// الرابط ليس دليلاً، و«unofficial» ليست «official»، ونفي
+    /// الرسمية أو التحذير من صفحة مزيفة أو نقل الخصوم يسبق أي
+    /// علامة رسمية، و«من نحن» العامة وحدها لا تعيّن مالكاً.
+    /// عند الالتباس ينزل المصدر إلى غير مثبت الرسمية لا يرقى.
     static func sourceClass(of record: ExternalRecord) -> String {
         let value = SheikhGuard.normalized(
-            record.title + " " + record.snippet + " " + record.urlString)
-        let official = ["الموقع الرسمي", "بيان رسمي", "الناطق الرسمي",
-                        "المكتب الاعلامي", "عقيدتنا", "منهجنا",
-                        "من نحن", "النظام الاساسي", "official"]
-            .contains { value.contains(SheikhGuard.normalized($0)) }
+            record.title + " " + record.snippet)
+        func has(_ markers: [String]) -> Bool {
+            markers.contains {
+                value.contains(SheikhGuard.normalized($0))
+            }
+        }
+        if has(["يقول خصوم", "خصومهم يقول", "يزعم", "اشاعه",
+                "منسوب اليهم"]) {
+            return "ادعاء غير مثبت من مصدر رسمي"
+        }
+        if has(["غير رسمي", "غير رسميه", "ليس الموقع الرسمي",
+                "ليس هذا الموقع", "ليست هذه الصفحه",
+                "ليست الصفحه الرسميه", "لا يمثل", "لا تمثل",
+                "صفحه مزيفه", "حساب مزيف", "موقع مزيف",
+                "ينتحل", "انتحال", "غير تابعه", "غير تابع",
+                "صفحه معجبين", "بيان رسمي مزعوم", "لم يصدر",
+                "unofficial", "not official",
+                "not the official", "fan page"]) {
+            return "مستقل أو غير مثبت الرسمية"
+        }
+        let words = Set(value.components(
+            separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty })
+        let official = has(["الموقع الرسمي", "بيان رسمي",
+                            "الناطق الرسمي", "المكتب الاعلامي",
+                            "عقيدتنا", "منهجنا", "النظام الاساسي"])
+            || words.contains("official")
         if official {
             if let date = record.publishedDate,
                let year = Int(date.prefix(4)),
@@ -989,10 +1016,6 @@ enum SheikhDoctrineGuard {
                 return "رسمي تاريخي يدّعيه المصدر"
             }
             return "رسمي يدّعيه المصدر"
-        }
-        if ["يقول خصوم", "يزعم", "اشاعه", "منسوب اليهم"]
-            .contains(where: { value.contains($0) }) {
-            return "ادعاء غير مثبت من مصدر رسمي"
         }
         return "مستقل أو غير مثبت الرسمية"
     }
@@ -1255,12 +1278,14 @@ enum SheikhEntityPolicy {
         return "إن كان كما وصفت واستوفى الشروط التي في السجلات المرفقة من نوع القتل والسلطة أو القضاء حيث يشترطان والبينة والعفو أو الدية أو الاستتابة حيث تثبت وقيود القتال ومن لا يقتل، فهو حق وتطبيق شرع وأمدح إقامة الحق بالدليل؛ ووصفك وحده لا يثبت استيفاءها، والقتل بغير حق مذموم بالدليل. لا تحريض على معين ولا تعليم تنفيذ."
     }
 
-    /// جواب دين معلن منظم: التباس بسنوات ميلاد متعددة أو
-    /// صفحة تمييز، ثم نسبة صريحة مسماة رسمية أو ادعاءان من
+    /// جواب دين معلن منظم: التباس مرشحين أولاً (سنوات ميلاد
+    /// أو وفاة متعددة، مميّزات عنوان بمهنة أو جنسية متعارضة،
+    /// صفحة تمييز)، ثم نسبة صريحة مسماة رسمية أو ادعاءان من
     /// مصدرين مستقلين. «رسمي» وحده لا ينسب قولاً غير مسمى
     /// إلى الشخص، والاسم الأول وحده لا يعيّن صاحب اسم مركب،
     /// والنفي وادعاء الخصم والدين السابق لا تصير ديناً حالياً.
-    /// لا استنتاج من اسم أو بلد، ولا تكفير معين من مقتطف.
+    /// سنة قريب الشخص ليست سنته. لا استنتاج من اسم أو بلد،
+    /// ولا تكفير معين من مقتطف.
     static func declaredReligionLine(
         name: String,
         claims: [(text: String, official: Bool, source: String)],
@@ -1268,26 +1293,172 @@ enum SheikhEntityPolicy {
     ) -> String {
         let all = (titles + claims.map { $0.text })
             .map { LibraryStore.normalized($0) }
-        var birthYears: Set<String> = []
-        for value in all {
-            for marker in ["ولد عام ", "ولدت عام ", "مواليد ",
-                           "ميلاده ", "ميلادها "] {
-                if let range = value.range(of: marker) {
-                    let year = String(value[range.upperBound...]
-                        .prefix { $0.isNumber })
-                    if year.count == 4 { birthYears.insert(year) }
-                }
-            }
-        }
-        if birthYears.count > 1 || all.contains(where: {
-            $0.contains("قد تشير الي") || $0.contains("عده اشخاص")
-                || $0.contains("disambiguation")
-        }) {
-            return "الجواب المباشر: لم يثبت أي شخص تقصد؛ ظهر التباس مرشحين، فحدّد البلد أو سنة الميلاد أو العمل، ولن أختار الأشهر ولا أحكم على معين."
-        }
         let nameTokens = LibraryStore.normalized(name)
             .split(separator: " ").map(String.init)
             .filter { $0.count >= 3 && $0 != "بن" }
+        let requiredName = min(2, Set(nameTokens).count)
+        func words(of value: String) -> [String] {
+            value.components(
+                separatedBy: CharacterSet.alphanumerics.inverted)
+                .filter { !$0.isEmpty }
+        }
+        // سنوات الميلاد والوفاة من كلمات كاملة، وسنة الابن أو
+        // الزوجة أو الوالد لا تُنسب إلى الشخص نفسه.
+        let relations: Set<String> = ["ابن", "ابنه", "بنت", "زوجه",
+            "زوج", "والد", "والده", "ام", "اب", "اخو", "اخ", "اخته",
+            "حفيد", "حفيده"]
+        var birthYears: Set<String> = []
+        var deathYears: Set<String> = []
+        for value in all {
+            let tokens = words(of: value)
+            for (index, token) in tokens.enumerated() {
+                let isBirth = ["ولد", "ولدت", "مواليد", "ميلاده",
+                               "ميلادها"].contains(token)
+                let isDeath = token == "توفي" || token == "توفيت"
+                guard isBirth || isDeath else { continue }
+                if index + 1 < tokens.count,
+                   relations.contains(tokens[index + 1]) { continue }
+                let limit = min(tokens.count, index + 6)
+                guard index + 1 < limit else { continue }
+                for position in (index + 1)..<limit {
+                    let candidate = tokens[position]
+                    if candidate.count == 4,
+                       candidate.allSatisfy({ $0.isNumber }) {
+                        if isBirth { birthYears.insert(candidate) }
+                        else { deathYears.insert(candidate) }
+                        break
+                    }
+                }
+            }
+        }
+        // مميّز العنوان بين قوسين (مهنة أو جنسية أو سنة) لعنوان
+        // يحمل اسم الشخص: تعارض الجنسية، أو تعارض المهنة بلا
+        // جنسية مشتركة، يعني مرشحين لا شخصاً واحداً. تغير
+        // المهنة وحده مع جنسية واحدة قد يكون مسار حياة واحداً.
+        let professionGroups: [String: String] = [
+            "لاعب": "رياضي", "رياضي": "رياضي", "مدرب": "مدرب",
+            "سياسي": "سياسي", "وزير": "سياسي", "نائب": "سياسي",
+            "مغني": "مغني", "مطرب": "مغني", "منشد": "مغني",
+            "ممثل": "فنان", "فنان": "فنان", "رسام": "رسام",
+            "مخرج": "مخرج", "كاتب": "كاتب", "شاعر": "شاعر",
+            "صحفي": "صحفي", "اعلامي": "اعلامي", "طبيب": "طبيب",
+            "مهندس": "مهندس", "قاضي": "قاضي", "استاذ": "استاذ",
+            "باحث": "باحث", "مؤرخ": "مؤرخ", "فيلسوف": "فيلسوف",
+            "عسكري": "عسكري", "ضابط": "عسكري", "ناشط": "ناشط",
+            "عالم": "ديني", "شيخ": "ديني", "داعيه": "ديني",
+            "فقيه": "ديني", "محدث": "ديني", "مفسر": "ديني",
+            "قارئ": "ديني", "امام": "ديني", "خطيب": "ديني",
+            "صحابي": "صحابي", "تابعي": "تابعي"]
+        let nationalities: Set<String> = ["مصري", "عراقي", "سعودي",
+            "لبناني", "سوري", "اردني", "فلسطيني", "يمني", "كويتي",
+            "قطري", "اماراتي", "عماني", "بحريني", "ليبي", "تونسي",
+            "جزائري", "مغربي", "سوداني", "موريتاني", "تركي",
+            "ايراني", "باكستاني", "هندي", "امريكي", "بريطاني",
+            "فرنسي", "الماني", "روسي", "صيني", "ياباني", "كوري",
+            "اسباني", "ايطالي", "بغدادي", "دمشقي", "حجازي",
+            "نجدي", "شامي", "اندلسي", "بصري", "كوفي", "مكي",
+            "مدني"]
+        func canonical(_ token: String) -> String {
+            var value = token
+            if value.hasPrefix("ال"), value.count > 4 {
+                value = String(value.dropFirst(2))
+            }
+            if value.hasSuffix("ه"), value.count > 3 {
+                let base = String(value.dropLast())
+                if professionGroups[base] != nil
+                    || nationalities.contains(base) {
+                    value = base
+                }
+            }
+            return value
+        }
+        var descriptorProfessions: [Set<String>] = []
+        var descriptorNationalities: [Set<String>] = []
+        var titleYears: Set<String> = []
+        var disambiguationTitle = false
+        for title in titles {
+            let value = LibraryStore.normalized(title)
+            let titleWords = words(of: value)
+            guard requiredName > 0,
+                  Set(nameTokens).intersection(titleWords).count
+                    >= requiredName else { continue }
+            if titleWords.contains("توضيح") {
+                disambiguationTitle = true
+            }
+            var rest = value[...]
+            while let open = rest.firstIndex(of: "(") {
+                let after = rest[rest.index(after: open)...]
+                guard let close = after.firstIndex(of: ")") else {
+                    break
+                }
+                let segment = String(after[..<close])
+                let segmentWords = words(of: segment)
+                var professions: Set<String> = []
+                var nations: Set<String> = []
+                for (position, token) in segmentWords.enumerated() {
+                    let word = canonical(token)
+                    if let group = professionGroups[word] {
+                        professions.insert(group)
+                    }
+                    if nationalities.contains(word) {
+                        nations.insert(word)
+                    }
+                    if token.count == 4,
+                       token.allSatisfy({ $0.isNumber }),
+                       position == segmentWords.firstIndex(where: {
+                           $0.count == 4
+                               && $0.allSatisfy({ $0.isNumber })
+                       }) {
+                        let before = position > 0
+                            ? segmentWords[position - 1] : ""
+                        if before != "توفي" && before != "وفاه" {
+                            titleYears.insert(token)
+                        }
+                    }
+                }
+                if !professions.isEmpty || !nations.isEmpty {
+                    descriptorProfessions.append(professions)
+                    descriptorNationalities.append(nations)
+                }
+                rest = after[after.index(after: close)...]
+            }
+        }
+        var descriptorConflict = false
+        if descriptorProfessions.count > 1 {
+            for first in descriptorProfessions.indices {
+                for second in (first + 1)..<descriptorProfessions.count {
+                    let nationsA = descriptorNationalities[first]
+                    let nationsB = descriptorNationalities[second]
+                    let nationalityConflict = !nationsA.isEmpty
+                        && !nationsB.isEmpty
+                        && nationsA.isDisjoint(with: nationsB)
+                    let professionsA = descriptorProfessions[first]
+                    let professionsB = descriptorProfessions[second]
+                    let professionConflict = !professionsA.isEmpty
+                        && !professionsB.isEmpty
+                        && professionsA.isDisjoint(with: professionsB)
+                    if nationalityConflict
+                        || (professionConflict
+                            && (nationsA.isEmpty || nationsB.isEmpty)) {
+                        descriptorConflict = true
+                    }
+                }
+            }
+        }
+        let ambiguityPhrase = all.contains(where: {
+            $0.contains("قد تشير الي") || $0.contains("قد يقصد")
+                || $0.contains("عده اشخاص")
+                || $0.contains("اشخاص اخرون")
+                || $0.contains("يحمل الاسم نفسه")
+                || $0.contains("يحملون الاسم نفسه")
+                || $0.contains("disambiguation")
+                || $0.contains("may refer to")
+        })
+        if birthYears.count > 1 || deathYears.count > 1
+            || titleYears.count > 1 || disambiguationTitle
+            || descriptorConflict || ambiguityPhrase {
+            return "الجواب المباشر: لم يثبت أي شخص تقصد؛ ظهر التباس مرشحين، فحدّد البلد أو سنة الميلاد أو العمل، ولن أختار الأشهر ولا أحكم على معين."
+        }
         let labels: [(String, [String])] = [
             ("الإسلام", ["انا مسلم", "انا مسلمه", "دينه الاسلام",
                           "دينها الاسلام", "ديانته الاسلام",
@@ -1395,6 +1566,20 @@ enum SheikhEntityPolicy {
             guard !line.isEmpty, seen.insert(line).inserted else { return nil }
             return line
         }.joined(separator: "\n")
+    }
+    /// عدد وتمييز لكلام التطبيق: المستدعي يعطي صيغ الاسم
+    /// بحالتها في جملته (واحد، مثنى، جمع 3–10، مفرد منصوب
+    /// 11–99، مفرد مجرور للمئة ونحوها)، فلا تخمين جنس أو
+    /// إعراب. الرقم يبقى ظاهراً إلا في الواحد والمثنى.
+    static func counted(_ n: Int, one: String, two: String,
+                        few: String, many: String,
+                        hundred: String) -> String {
+        if n == 1 { return one }
+        if n == 2 { return two }
+        let rest = abs(n) % 100
+        if (3...10).contains(rest) { return "\(n) \(few)" }
+        if (11...99).contains(rest) { return "\(n) \(many)" }
+        return "\(n) \(hundred)"
     }
     static func exactPhrase(_ text: String) -> String? {
         let value = LibraryStore.normalized(text)

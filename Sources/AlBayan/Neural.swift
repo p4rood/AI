@@ -213,7 +213,7 @@ final class SheikhNeural: ObservableObject {
         }
         if decodePretrained() {
             statusText = "النواة تعمل بأوزانها المدرّبة المضمّنة "
-                + "(\(Self.parameterCount) معاملاً)."
+                + "(\(SheikhEntityPolicy.counted(Self.parameterCount, one: "معامل واحد", two: "معاملان", few: "معاملات", many: "معاملاً", hundred: "معامل")))."
         } else {
             statusText = "تعذّر فك أوزان النواة المضمّنة؛ "
                 + "القواعد والكتب والويب تعمل بدونها ولا أخفي ذلك."
@@ -499,7 +499,8 @@ final class SheikhNeural: ObservableObject {
     private func pooled(wordIdx: [Int], charIdx: [Int]) -> [Float] {
         var out = [Float](repeating: 0, count: Self.dim)
         if !wordIdx.isEmpty {
-            for idx in wordIdx {
+            for idx in wordIdx
+            where idx >= 0 && (idx + 1) * Self.dim <= wordEmb.count {
                 let base = idx * Self.dim
                 for j in 0..<Self.dim { out[j] += wordEmb[base + j] }
             }
@@ -508,7 +509,8 @@ final class SheikhNeural: ObservableObject {
         }
         if !charIdx.isEmpty {
             var charPart = [Float](repeating: 0, count: Self.dim)
-            for idx in charIdx {
+            for idx in charIdx
+            where idx >= 0 && (idx + 1) * Self.dim <= charEmb.count {
                 let base = idx * Self.dim
                 for j in 0..<Self.dim { charPart[j] += charEmb[base + j] }
             }
@@ -525,15 +527,25 @@ final class SheikhNeural: ObservableObject {
         return pooled(wordIdx: features.words, charIdx: features.chars)
     }
 
+    /// جيب تمام في [-1، 1]. طولان مختلفان ليسا متجهين في
+    /// فضاء واحد فلا يقص الأطول صامتاً، والفارغ والصفر وغير
+    /// المنتهي صفر: لانهاية على لانهاية كانت NaN يسمم الترتيب.
     static func cosine(_ a: [Float], _ b: [Float]) -> Double {
+        guard !a.isEmpty, a.count == b.count else { return 0 }
         var dot = 0.0, normA = 0.0, normB = 0.0
-        for i in 0..<min(a.count, b.count) {
-            dot += Double(a[i]) * Double(b[i])
-            normA += Double(a[i]) * Double(a[i])
-            normB += Double(b[i]) * Double(b[i])
+        for i in a.indices {
+            let x = Double(a[i])
+            let y = Double(b[i])
+            guard x.isFinite, y.isFinite else { return 0 }
+            dot += x * y
+            normA += x * x
+            normB += y * y
         }
-        guard normA > 0, normB > 0 else { return 0 }
-        return dot / (normA.squareRoot() * normB.squareRoot())
+        guard normA > 0, normB > 0,
+              normA.isFinite, normB.isFinite, dot.isFinite
+        else { return 0 }
+        let value = dot / (normA.squareRoot() * normB.squareRoot())
+        return value.isFinite ? max(-1.0, min(1.0, value)) : 0
     }
 
     /// درجة إعادة ترتيب مدرّبة: تغطية كلمات وتشابه تضمين،
@@ -541,11 +553,24 @@ final class SheikhNeural: ObservableObject {
     func rerankScore(coverage: Double, cosine: Double,
                      isQuran: Bool, lengthNorm: Double) -> Double {
         ensureLoaded()
-        return Double(rerank[0]) * coverage
-            + Double(rerank[1]) * cosine
-            + Double(rerank[2]) * (isQuran ? 1 : 0)
-            + Double(rerank[3]) * (lengthNorm - 0.5)
-            + Double(rerank[4])
+        // مدخل أو وزن غير منتهٍ صفر في حده، والنسب في حدودها
+        // المعلنة، فلا تخرج درجة NaN إلى فرز المسارات.
+        func weight(_ index: Int) -> Double {
+            guard rerank.indices.contains(index) else { return 0 }
+            let value = Double(rerank[index])
+            return value.isFinite ? value : 0
+        }
+        func unit(_ value: Double) -> Double {
+            value.isFinite ? max(0.0, min(1.0, value)) : 0
+        }
+        let safeCosine = cosine.isFinite
+            ? max(-1.0, min(1.0, cosine)) : 0.0
+        let score = weight(0) * unit(coverage)
+            + weight(1) * safeCosine
+            + weight(2) * (isQuran ? 1 : 0)
+            + weight(3) * (unit(lengthNorm) - 0.5)
+            + weight(4)
+        return score.isFinite ? score : 0
     }
 
     // MARK: استدلال
@@ -597,11 +622,34 @@ final class SheikhNeural: ObservableObject {
                                rows: NeuralTopic.allCases.count))
     }
 
+    /// softmax مجموعها واحد دائماً لغير الفارغة. طرح الذروة
+    /// يمنع فيض الأسس الضخمة، لكنه وحده لم يكن كافياً: لانهاية
+    /// ناقص لانهاية وNaN وكله سالب اللانهاية كانت ترجع NaN.
+    /// الموجبة اللانهاية تتقاسم الواحد، وNaN وسالب اللانهاية
+    /// احتمالها صفر ما دام منتهٍ واحد، وبلا أي منتهٍ توزيع
+    /// منتظم معلن لا سم في التدرج والثقة.
     private static func softmax(_ logits: [Float]) -> [Double] {
-        let peak = logits.max() ?? 0
-        let exps = logits.map { exp(Double($0 - peak)) }
+        if logits.isEmpty { return [] }
+        let infinite = logits.filter { $0 == .infinity }.count
+        if infinite > 0 {
+            return logits.map {
+                $0 == .infinity ? 1.0 / Double(infinite) : 0.0
+            }
+        }
+        let finite = logits.filter { $0.isFinite }
+        guard let peak = finite.max() else {
+            return [Double](repeating: 1.0 / Double(logits.count),
+                            count: logits.count)
+        }
+        let exps = logits.map { logit -> Double in
+            logit.isFinite ? exp(Double(logit) - Double(peak)) : 0.0
+        }
         let total = exps.reduce(0, +)
-        return total > 0 ? exps.map { $0 / total } : exps
+        guard total > 0, total.isFinite else {
+            return [Double](repeating: 1.0 / Double(logits.count),
+                            count: logits.count)
+        }
+        return exps.map { $0 / total }
     }
 
     func predict(text: String, hasLastTopic: Bool,

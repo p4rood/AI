@@ -368,7 +368,7 @@ final class LibraryStore: ObservableObject {
         where book.id != "quran-tanzil" && !book.isBlocked {
             available += 1
         }
-        var text: String = "المكتبة: مثبت \(installed.count) من \(available) كتاباً متاحاً."
+        var text: String = "المكتبة: مثبت \(installed.count) من \(SheikhEntityPolicy.counted(available, one: "كتاب واحد متاح", two: "كتابين متاحين", few: "كتب متاحة", many: "كتاباً متاحاً", hundred: "كتاب متاح"))."
         if isSyncing { text += " المزامنة جارية الآن في الخلفية." }
         if let syncStatus { text += " " + syncStatus }
         return text
@@ -397,11 +397,30 @@ final class LibraryStore: ObservableObject {
         booksDirectory.appendingPathComponent(bookID, isDirectory: true)
             .appendingPathComponent("terms.tsv")
     }
+    /// فهرس عبارات ثلاثية الكلمات الشائعة ودليل كلمتها الأولى،
+    /// بجانب فهرس الكلمات؛ يدخلان حساب سقف 7GB القائم.
+    nonisolated static func phrasesURL(_ bookID: String) -> URL {
+        booksDirectory.appendingPathComponent(bookID, isDirectory: true)
+            .appendingPathComponent("phrases.tsv")
+    }
+    nonisolated static func phrasesDirectoryURL(_ bookID: String) -> URL {
+        booksDirectory.appendingPathComponent(bookID, isDirectory: true)
+            .appendingPathComponent("phrases-dir.tsv")
+    }
     /// ذاكرة العلم لكل كتاب: عقدة لكل مقطع بمعرفه وبابه
     /// وموضوعاته وأحكامه ومراجع آياته وأحاديثه وبصمته.
     nonisolated static func knowledgeURL(_ bookID: String) -> URL {
         booksDirectory.appendingPathComponent(bookID, isDirectory: true)
             .appendingPathComponent("knowledge.jsonl")
+    }
+    /// فهرس مفردات دائم لكتاب PDF رفعه المستخدم: مجلد مستقل
+    /// بمعرف الكتاب، فيدخل حجمه في حساب سقف 7GB القائم.
+    nonisolated static func pdfIndexURL(_ bookID: UUID) -> URL {
+        booksDirectory
+            .appendingPathComponent(
+                "pdf-" + bookID.uuidString.lowercased(),
+                isDirectory: true)
+            .appendingPathComponent("index.tsv")
     }
 
     init() {
@@ -424,6 +443,20 @@ final class LibraryStore: ObservableObject {
            let saved = try? JSONDecoder().decode(Set<String>.self, from: data) {
             // علامة حذف لكتاب صار مثبتاً لا معنى لها.
             explicitlyDeleted = saved.filter { installed[$0] == nil }
+        }
+        // كتب PDF القديمة بلا فهرس دائم: يُبنى مرة في الخلفية،
+        // والبحث قبل اكتماله يمسح المقاطع كما كان، فلا نتيجة
+        // ناقصة ولا انتظار في أول سؤال.
+        let legacyBooks = books
+        if !legacyBooks.isEmpty {
+            Task.detached(priority: .utility) {
+                for book in legacyBooks
+                where !Self.pdfIndexIsValid(
+                    book, at: Self.pdfIndexURL(book.id)) {
+                    _ = Self.buildPDFIndex(
+                        book, at: Self.pdfIndexURL(book.id))
+                }
+            }
         }
     }
 
@@ -565,7 +598,7 @@ final class LibraryStore: ObservableObject {
             if automatic {
                 syncStatus = plan.deferredOverCap.isEmpty
                     ? "المكتبة مكتملة محلياً؛ لا تنزيل عند هذا الفتح."
-                    : "أُجّل \(plan.deferredOverCap.count) كتاباً لسقف التخزين 7GB أو حجم غير مثبت."
+                    : "أُجّل \(SheikhEntityPolicy.counted(plan.deferredOverCap.count, one: "كتاب واحد", two: "كتابان", few: "كتب", many: "كتاباً", hundred: "كتاب")) لسقف التخزين 7GB أو حجم غير مثبت."
             }
             return
         }
@@ -593,7 +626,7 @@ final class LibraryStore: ObservableObject {
             parts.append("أُجّل \(plan.deferredOverCap.count) لسقف 7GB")
         }
         if !plan.skippedDeleted.isEmpty {
-            parts.append("بقي \(plan.skippedDeleted.count) محذوفاً بطلبك لا يعود تلقائياً")
+            parts.append("الباقي محذوفاً بطلبك لا يعود تلقائياً: \(SheikhEntityPolicy.counted(plan.skippedDeleted.count, one: "كتاب واحد", two: "كتابان", few: "كتب", many: "كتاباً", hundred: "كتاب"))")
         }
         syncStatus = "مزامنة المكتبة: " + parts.joined(separator: "، ") + "."
     }
@@ -613,6 +646,8 @@ final class LibraryStore: ObservableObject {
     func remove(_ book: Book) {
         KnowledgeCache.shared.invalidate()
         books.removeAll { $0.id == book.id }
+        try? FileManager.default.removeItem(
+            at: Self.pdfIndexURL(book.id).deletingLastPathComponent())
         saveLegacy()
     }
 
@@ -651,19 +686,229 @@ final class LibraryStore: ObservableObject {
                 }
             }
             guard !passages.isEmpty else { return nil }
-            return Book(title: url.deletingPathExtension().lastPathComponent,
-                        passages: passages, category: category)
+            let book = Book(
+                title: url.deletingPathExtension().lastPathComponent,
+                passages: passages, category: category)
+            // فهرس مفردات دائم يبنى مع الاستيراد نفسه، فلا
+            // تُمسح مقاطع الكتاب وتُطبّع كلها في كل بحث بعده.
+            // فشله لا يفشل الاستيراد: البحث يرجع للمسح.
+            _ = Self.buildPDFIndex(book, at: Self.pdfIndexURL(book.id))
+            return book
         }.value
         guard let imported else {
             message = "تعذّرت قراءة PDF أو لا نص قابلاً للاستخراج فيه؛ قد يكون مصوراً ويحتاج OCR."
             return
         }
         KnowledgeCache.shared.invalidate()
+        for old in books
+        where old.title == imported.title
+            && old.effectiveCategory == category {
+            try? FileManager.default.removeItem(
+                at: Self.pdfIndexURL(old.id).deletingLastPathComponent())
+        }
         books.removeAll { $0.title == imported.title && $0.effectiveCategory == category }
         books.append(imported)
         books.sort { $0.title < $1.title }
         saveLegacy()
         message = "أُضيف «\(imported.title)» وفُهرس محلياً."
+    }
+
+    /// بصمة كتاب PDF من معرفات مقاطعه وصفحاتها وأطوالها
+    /// وطرفي نصوصها: مقاطع الكتاب لا تتغير بعد استيراده،
+    /// فتكفي لاكتشاف فهرس كتاب آخر أو نسخة مستبدلة بلا
+    /// قراءة النص كله في كل بحث.
+    nonisolated static func pdfFingerprint(_ book: Book) -> String {
+        var hash: UInt64 = 14695981039346656037
+        func mix(_ text: String) {
+            for byte in text.utf8 {
+                hash ^= UInt64(byte)
+                hash &*= 1099511628211
+            }
+        }
+        for passage in book.passages {
+            mix(passage.id.uuidString)
+            mix("|")
+            mix(String(passage.page))
+            mix("|")
+            mix(String(passage.text.utf8.count))
+            mix("|")
+            mix(String(passage.text.prefix(16)))
+            mix("|")
+            mix(String(passage.text.suffix(16)))
+            mix(";")
+        }
+        return String(hash, radix: 16)
+    }
+
+    /// يبني فهرس مفردات كتاب PDF: ترويسة بعدد المقاطع
+    /// وبصمتها، ثم سطر لكل كلمة مطبعة بأرقام مقاطعها.
+    /// كلمات من حرفين إلى 128؛ الأقصر لا تطابق صيغة بحث،
+    /// والأطول ملتصقة استخراجاً يبقى مسحها عند الحاجة.
+    /// الكتابة مؤقتة ثم استبدال، فلا فهرس نصف مكتوب.
+    nonisolated static func buildPDFIndex(
+        _ book: Book, at url: URL
+    ) -> Bool {
+        var postings: [String: [Int]] = [:]
+        for (ordinal, passage) in book.passages.enumerated() {
+            var seen: Set<String> = []
+            let words: [String] = normalized(passage.text)
+                .components(
+                    separatedBy: CharacterSet.alphanumerics.inverted)
+            for word in words
+            where word.count >= 2 && word.count <= 128
+                && seen.insert(word).inserted {
+                postings[word, default: []].append(ordinal)
+            }
+        }
+        let directory: URL = url.deletingLastPathComponent()
+        do {
+            try FileManager.default.createDirectory(
+                at: directory, withIntermediateDirectories: true)
+        } catch { return false }
+        let temporary: URL = url.appendingPathExtension("tmp")
+        try? FileManager.default.removeItem(at: temporary)
+        guard FileManager.default.createFile(
+                atPath: temporary.path, contents: nil),
+              let output = try? FileHandle(forWritingTo: temporary)
+        else { return false }
+        var ok: Bool = true
+        func write(_ text: String) {
+            guard ok else { return }
+            do {
+                try output.write(contentsOf: Data(text.utf8))
+            } catch { ok = false }
+        }
+        write("#pdf1\t\(book.passages.count)\t"
+              + pdfFingerprint(book) + "\n")
+        var batch: String = ""
+        for word in postings.keys.sorted() {
+            let ordinals: [Int] = postings[word] ?? []
+            let list: String = ordinals.map { String($0) }
+                .joined(separator: ",")
+            batch += word + "\t" + list + "\n"
+            if batch.utf8.count > 64 * 1024 {
+                write(batch)
+                batch = ""
+            }
+        }
+        write(batch)
+        try? output.close()
+        guard ok else {
+            try? FileManager.default.removeItem(at: temporary)
+            return false
+        }
+        try? FileManager.default.removeItem(at: url)
+        do {
+            try FileManager.default.moveItem(at: temporary, to: url)
+            return true
+        } catch {
+            try? FileManager.default.removeItem(at: temporary)
+            return false
+        }
+    }
+
+    /// ترويسة الفهرس تطابق هذا الكتاب بعينه، وإلا لا يُستعمل.
+    nonisolated static func pdfIndexIsValid(
+        _ book: Book, at url: URL
+    ) -> Bool {
+        guard let reader = LineReader(url) else { return false }
+        defer { reader.close() }
+        guard let header = reader.nextLine() else { return false }
+        let head: [Substring] = header.split(separator: "\t")
+        return head.count == 3 && head[0] == "#pdf1"
+            && Int(head[1]) == book.passages.count
+            && String(head[2]) == pdfFingerprint(book)
+    }
+
+    /// أرقام مقاطع PDF التي قد تطابق صيغ البحث، من مفردات
+    /// الفهرس وحده وبمطابقة الكلمة نفسها في المسح، فالدرجة
+    /// بعدها على المرشحين فقط ولا تتغير النتيجة ولا الترتيب.
+    /// nil عند غياب الفهرس أو فساده أو صيغة من حرف واحد،
+    /// فيرجع المستدعي لمسح المقاطع كما كان.
+    nonisolated static func pdfIndexCandidates(
+        _ book: Book, groups: [[String]], at url: URL
+    ) -> [Int]? {
+        var forms: [String] = []
+        for group in groups { forms.append(contentsOf: group) }
+        guard !forms.isEmpty,
+              forms.allSatisfy({ $0.count >= 2 }) else { return nil }
+        guard let reader = LineReader(url) else { return nil }
+        defer { reader.close() }
+        guard let header = reader.nextLine() else { return nil }
+        let head: [Substring] = header.split(separator: "\t")
+        guard head.count == 3, head[0] == "#pdf1",
+              Int(head[1]) == book.passages.count,
+              String(head[2]) == pdfFingerprint(book)
+        else { return nil }
+        let matcher = PrivateBrain.FormMatcher(forms: forms)
+        var found: Set<Int> = []
+        while let line = reader.nextLine() {
+            guard let tab = line.firstIndex(of: "\t") else {
+                return nil
+            }
+            let word: String = String(line[..<tab])
+            if matcher.matchingForms(in: word).isEmpty { continue }
+            let tail: Substring = line[line.index(after: tab)...]
+            for part in tail.split(separator: ",") {
+                guard let ordinal = Int(part),
+                      ordinal >= 0,
+                      ordinal < book.passages.count
+                else { return nil }
+                found.insert(ordinal)
+            }
+        }
+        return found.sorted()
+    }
+
+    /// مرشحو عبارة دقيقة في كتاب PDF: تقاطع مقاطع كلماتها
+    /// من الفهرس، والتحقق من التتابع بعدها على المرشحين.
+    /// كلمة غائبة من الفهرس تعني عبارة غائبة فتُرجع فارغة،
+    /// وnil للفساد أو كلمة خارج حدود الفهرس فيُمسح الكتاب.
+    nonisolated static func pdfExactCandidates(
+        _ book: Book, words: [String], at url: URL
+    ) -> [Int]? {
+        guard !words.isEmpty,
+              words.allSatisfy({ $0.count >= 2 && $0.count <= 128 })
+        else { return nil }
+        guard let reader = LineReader(url) else { return nil }
+        defer { reader.close() }
+        guard let header = reader.nextLine() else { return nil }
+        let head: [Substring] = header.split(separator: "\t")
+        guard head.count == 3, head[0] == "#pdf1",
+              Int(head[1]) == book.passages.count,
+              String(head[2]) == pdfFingerprint(book)
+        else { return nil }
+        let wanted: Set<String> = Set(words)
+        var postings: [String: Set<Int>] = [:]
+        while let line = reader.nextLine() {
+            guard let tab = line.firstIndex(of: "\t") else {
+                return nil
+            }
+            let word: String = String(line[..<tab])
+            if !wanted.contains(word) { continue }
+            var ordinals: Set<Int> = []
+            let tail: Substring = line[line.index(after: tab)...]
+            for part in tail.split(separator: ",") {
+                guard let ordinal = Int(part),
+                      ordinal >= 0,
+                      ordinal < book.passages.count
+                else { return nil }
+                ordinals.insert(ordinal)
+            }
+            postings[word] = ordinals
+            if postings.count == wanted.count { break }
+        }
+        guard postings.count == wanted.count else { return [] }
+        var result: Set<Int>? = nil
+        for word in wanted {
+            let ordinals: Set<Int> = postings[word] ?? []
+            if let current = result {
+                result = current.intersection(ordinals)
+            } else {
+                result = ordinals
+            }
+        }
+        return (result ?? []).sorted()
     }
 
     // MARK: تصفح كتاب مثبت
@@ -804,7 +1049,17 @@ final class LibraryStore: ObservableObject {
 
         for book in books where book.effectiveCategory == category {
             onBook?(book.title)
-            for passage in book.passages where !hiddenPassageIDs.contains(passage.id.uuidString) {
+            // فهرس PDF الدائم يعطي المرشحين وحدهم للدرجة
+            // نفسها؛ غيابه أو فساده يرجع لمسح المقاطع كلها.
+            var targets: [Passage] = book.passages
+            if let ordinals = Self.pdfIndexCandidates(
+                book, groups: groups, at: Self.pdfIndexURL(book.id)) {
+                targets = []
+                for ordinal in ordinals {
+                    targets.append(book.passages[ordinal])
+                }
+            }
+            for passage in targets where !hiddenPassageIDs.contains(passage.id.uuidString) {
                 let score = Self.score(Self.normalized(passage.text), groups: groups)
                 guard score > 0 else { continue }
                 scored.append((score, DisplayPassage(
@@ -818,12 +1073,12 @@ final class LibraryStore: ObservableObject {
         return result
     }
 
-    /// بحث عبارة دقيق مطبّع من الفهرس الدائم القائم: قوائم
-    /// كلمات العبارة وحدها، تقاطعها من الأندر، ثم تحقق التتابع
+    /// بحث عبارة دقيق مطبّع من الفهرس الدائم القائم: عبارات
+    /// ثلاثية الكلمات الشائعة إن وجد فهرسها، وإلا قوائم
+    /// كلمات العبارة وحدها وتقاطعها من الأندر، ثم تحقق التتابع
     /// في المقاطع المرشحة. لا كلمات وقف محذوفة، ولا مرادفات،
-    /// ولا كبت مواضع مكررة. النقص المعلن: لا دليل إزاحات
-    /// مفردات ولا ن-غرامات بعد، فقد يقرأ أسطر فهرس حتى يجد
-    /// كلمات العبارة كلها، وكتب PDF القديمة تُفحص مقاطعها.
+    /// ولا كبت مواضع مكررة. كتب PDF من فهرسها الدائم
+    /// بمرشحي تقاطع كلماتها، ومسح مقاطعها عند فساده.
     func searchExactPhrase(_ phrase: String) async -> [DisplayPassage] {
         let words = Self.phraseWords(phrase)
         guard words.count >= 2 else { return [] }
@@ -862,7 +1117,15 @@ final class LibraryStore: ObservableObject {
             })
         for found in perBook { result.append(contentsOf: found) }
         for book in books where book.effectiveCategory == .trusted {
-            for passage in book.passages
+            var targets: [Passage] = book.passages
+            if let ordinals = Self.pdfExactCandidates(
+                book, words: words, at: Self.pdfIndexURL(book.id)) {
+                targets = []
+                for ordinal in ordinals {
+                    targets.append(book.passages[ordinal])
+                }
+            }
+            for passage in targets
             where !hidden.contains(passage.id.uuidString)
                 && Self.containsPhrase(passage.text, words: words) {
                 result.append(DisplayPassage(
@@ -907,6 +1170,18 @@ final class LibraryStore: ObservableObject {
         let offsets = offsetsLine.split(separator: ",")
             .compactMap { Int64($0) }
         guard offsets.count == chunkCount else { return [] }
+        // عبارة ثلاث كلمات فأكثر: فهرس العبارات الشائعة يعطي
+        // مرشحي تتابعها مباشرة، فلا يجلب تقاطع كلمات شائعة
+        // آلاف المقاطع ليتحقق منها واحداً واحداً. غيابه أو
+        // فساده أو عدم وجود ثلاثية مخزنة يرجع لتقاطع الكلمات.
+        var candidates: Set<Int>? = nil
+        if words.count >= 3,
+           let ordinals = phraseCandidates(
+               bookID: bookID, words: words,
+               chunkCount: chunkCount, chunksBytes: chunksBytes) {
+            candidates = Set(ordinals)
+        }
+        if candidates == nil {
         // الفهرس القائم لا يحمل كلمات من حرف واحد؛ التتابع
         // الكامل يتحقق بعد جلب المرشح، فلا تضيع دقته.
         let wanted = Set(words.filter { $0.count >= 2 && $0.count <= 30 })
@@ -978,9 +1253,14 @@ final class LibraryStore: ObservableObject {
         guard postings.count == wanted.count else { return [] }
         let lists: [Set<Int>] =
             postings.values.sorted { $0.count < $1.count }
-        var candidates: Set<Int> = lists[0]
-        for list in lists.dropFirst() { candidates.formIntersection(list) }
-        guard let handle = try? FileHandle(forReadingFrom: chunksURL(bookID))
+        var intersected: Set<Int> = lists[0]
+        for list in lists.dropFirst() {
+            intersected.formIntersection(list)
+        }
+        candidates = intersected
+        }
+        guard let candidates,
+              let handle = try? FileHandle(forReadingFrom: chunksURL(bookID))
         else { return [] }
         defer { try? handle.close() }
         let decoder = JSONDecoder()
@@ -998,6 +1278,217 @@ final class LibraryStore: ObservableObject {
                 text: chunk.text, category: .trusted, provisional: true))
         }
         return found
+    }
+
+    /// يبني فهرس عبارات ثلاثية كلماتها كلها شائعة في الكتاب
+    /// (تكرار وثائقي عند عتبة المستدعي): سطر لكل ثلاثية
+    /// مطبعة بأرقام مقاطعها مرتباً، ودليل إزاحة أول سطر لكل
+    /// كلمة أولى. الثلاثية ذات كلمة نادرة لا تخزن، فتقاطع
+    /// الكلمات عندها محدود أصلاً بقائمة النادرة. سقف أزواج
+    /// لكل مقطع يمنع انفجار الحجم؛ تجاوزه أو أي فشل يحذف
+    /// الفهرس القديم ولا يترك نصف فهرس، والبحث يرجع لتقاطع
+    /// الكلمات كما كان. التسلسل من طبقة بحث المقطع، وهي
+    /// تطبيع عنوانه ونصه، والتحقق الأخير على الأصل.
+    nonisolated static func buildPhraseIndex(
+        bookID: String, commonWords: Set<String>,
+        chunkCount: Int, chunksBytes: Int64
+    ) -> Bool {
+        let destination: URL = phrasesURL(bookID)
+        let directoryURL: URL = phrasesDirectoryURL(bookID)
+        try? FileManager.default.removeItem(at: destination)
+        try? FileManager.default.removeItem(at: directoryURL)
+        guard !commonWords.isEmpty, chunkCount > 0,
+              let reader = LineReader(chunksURL(bookID))
+        else { return false }
+        defer { reader.close() }
+        let decoder = JSONDecoder()
+        var postings: [String: [Int]] = [:]
+        var pairs: Int = 0
+        let pairCap: Int = max(20_000, chunkCount * 30)
+        var ordinal: Int = 0
+        while let line = reader.nextLine() {
+            if let chunk = try? decoder.decode(
+                StoredChunk.self, from: Data(line.utf8)) {
+                let sequence: [String] = chunk.search.components(
+                    separatedBy: CharacterSet.alphanumerics.inverted)
+                    .filter { !$0.isEmpty }
+                if sequence.count >= 3 {
+                    var seen: Set<String> = []
+                    for index in 0...(sequence.count - 3) {
+                        let first: String = sequence[index]
+                        let second: String = sequence[index + 1]
+                        let third: String = sequence[index + 2]
+                        guard commonWords.contains(first),
+                              commonWords.contains(second),
+                              commonWords.contains(third)
+                        else { continue }
+                        let key: String =
+                            first + " " + second + " " + third
+                        guard seen.insert(key).inserted else { continue }
+                        postings[key, default: []].append(ordinal)
+                        pairs += 1
+                        if pairs > pairCap { return false }
+                    }
+                }
+            }
+            ordinal += 1
+        }
+        guard ordinal == chunkCount else { return false }
+        let temporary: URL = destination.appendingPathExtension("tmp")
+        try? FileManager.default.removeItem(at: temporary)
+        guard FileManager.default.createFile(
+                atPath: temporary.path, contents: nil),
+              let output = try? FileHandle(forWritingTo: temporary)
+        else { return false }
+        var ok: Bool = true
+        var written: Int64 = 0
+        var directory: [String: Int64] = [:]
+        func write(_ text: String) {
+            guard ok else { return }
+            do {
+                try output.write(contentsOf: Data(text.utf8))
+                written += Int64(text.utf8.count)
+            } catch { ok = false }
+        }
+        write("#p1\t\(chunkCount)\t\(chunksBytes)\n")
+        var batch: String = ""
+        for key in postings.keys.sorted() {
+            let firstWord: String =
+                String(key.split(separator: " ").first ?? "")
+            if directory[firstWord] == nil {
+                directory[firstWord] =
+                    written + Int64(batch.utf8.count)
+            }
+            let list: String = (postings[key] ?? [])
+                .map { String($0) }.joined(separator: ",")
+            batch += key + "\t" + list + "\n"
+            if batch.utf8.count > 64 * 1024 {
+                write(batch)
+                batch = ""
+            }
+        }
+        write(batch)
+        try? output.close()
+        guard ok else {
+            try? FileManager.default.removeItem(at: temporary)
+            return false
+        }
+        do {
+            try FileManager.default.moveItem(at: temporary, to: destination)
+        } catch {
+            try? FileManager.default.removeItem(at: temporary)
+            return false
+        }
+        guard let attributes = try? FileManager.default
+                .attributesOfItem(atPath: destination.path),
+              let phrasesSize = attributes[.size] as? NSNumber
+        else {
+            try? FileManager.default.removeItem(at: destination)
+            return false
+        }
+        var text: String =
+            "#pd1\t\(chunksBytes)\t\(phrasesSize.int64Value)\n"
+        for word in directory.keys.sorted() {
+            text += "\(word)\t\(directory[word] ?? 0)\n"
+        }
+        do {
+            try text.write(to: directoryURL, atomically: true,
+                           encoding: .utf8)
+            return true
+        } catch {
+            try? FileManager.default.removeItem(at: destination)
+            return false
+        }
+    }
+
+    /// مرشحو عبارة من فهرس الثلاثيات: تقاطع قوائم كل ثلاثية
+    /// مخزنة في العبارة، فالمقطع الحامل للعبارة في كل قائمة
+    /// منها. nil إن غاب الفهرس أو فسد أو لم تخزن أي ثلاثية
+    /// من العبارة، فيرجع المستدعي لتقاطع الكلمات؛ وقائمة
+    /// فارغة نتيجة مثبتة لا غياب فهرس.
+    nonisolated static func phraseCandidates(
+        bookID: String, words: [String],
+        chunkCount: Int, chunksBytes: Int64
+    ) -> [Int]? {
+        guard words.count >= 3,
+              let attributes = try? FileManager.default
+                  .attributesOfItem(atPath: phrasesURL(bookID).path),
+              let phrasesSize = attributes[.size] as? NSNumber,
+              let directoryText = try? String(
+                  contentsOf: phrasesDirectoryURL(bookID),
+                  encoding: .utf8)
+        else { return nil }
+        let directoryLines: [String] =
+            directoryText.components(separatedBy: "\n")
+        guard directoryLines.first
+                == "#pd1\t\(chunksBytes)\t\(phrasesSize.int64Value)"
+        else { return nil }
+        var directory: [String: Int64] = [:]
+        for line in directoryLines.dropFirst() where !line.isEmpty {
+            let parts: [Substring] = line.split(separator: "\t")
+            guard parts.count == 2,
+                  let offset: Int64 = Int64(parts[1]),
+                  offset >= 0, offset < phrasesSize.int64Value
+            else { return nil }
+            directory[String(parts[0])] = offset
+        }
+        guard let headerReader = LineReader(phrasesURL(bookID))
+        else { return nil }
+        let header: String? = headerReader.nextLine()
+        headerReader.close()
+        guard header == "#p1\t\(chunkCount)\t\(chunksBytes)"
+        else { return nil }
+        var lists: [Set<Int>] = []
+        for index in 0...(words.count - 3) {
+            let first: String = words[index]
+            let second: String = words[index + 1]
+            let third: String = words[index + 2]
+            // ثلاثية فيها كلمة خارج حدود فهرس الكلمات لا
+            // يمكن أن تكون مخزنة، فلا بحث عنها أصلاً.
+            guard first.count >= 2, first.count <= 30,
+                  second.count >= 2, second.count <= 30,
+                  third.count >= 2, third.count <= 30,
+                  let offset: Int64 = directory[first],
+                  let section = LineReader(
+                      phrasesURL(bookID), offset: offset)
+            else { continue }
+            let key: String = first + " " + second + " " + third
+            var found: Set<Int>? = nil
+            var corrupt: Bool = false
+            while let line = section.nextLine() {
+                guard let tab = line.firstIndex(of: "\t") else {
+                    corrupt = true
+                    break
+                }
+                let current: String = String(line[..<tab])
+                if current > key { break }
+                guard current == key else { continue }
+                var ordinals: Set<Int> = []
+                let tail: Substring = line[line.index(after: tab)...]
+                for part in tail.split(separator: ",") {
+                    guard let ordinal: Int = Int(part),
+                          ordinal >= 0, ordinal < chunkCount
+                    else {
+                        corrupt = true
+                        break
+                    }
+                    ordinals.insert(ordinal)
+                }
+                found = ordinals
+                break
+            }
+            section.close()
+            if corrupt { return nil }
+            if let found { lists.append(found) }
+        }
+        guard !lists.isEmpty else { return nil }
+        let sortedLists: [Set<Int>] =
+            lists.sorted { $0.count < $1.count }
+        var result: Set<Int> = sortedLists[0]
+        for list in sortedLists.dropFirst() {
+            result.formIntersection(list)
+        }
+        return result.sorted()
     }
 
     /// روابط ذاكرة العلم من الدليل المعروض: آية إلى تفسير
@@ -1235,6 +1726,20 @@ final class LibraryStore: ObservableObject {
                 try? text.write(to: termsDirectoryURL(bookID),
                                 atomically: true, encoding: .utf8)
             }
+            // فهرس عبارات الثلاثيات الشائعة؛ فشله لا يفشل
+            // فهرس الكلمات، وبحث العبارة يرجع لتقاطعها.
+            // الشائعة: في 1٪ من المقاطع على الأقل وبحد
+            // أدنى عشرين مقطعاً، من تكرارها الوثائقي القائم.
+            let commonThreshold: Int = max(20, ordinal / 100)
+            var commonWords: Set<String> = []
+            for (word, list) in postings
+            where !word.hasPrefix("__")
+                && list.count >= commonThreshold {
+                commonWords.insert(word)
+            }
+            _ = buildPhraseIndex(
+                bookID: bookID, commonWords: commonWords,
+                chunkCount: ordinal, chunksBytes: size.int64Value)
             return true
         } catch {
             try? FileManager.default.removeItem(at: temporary)

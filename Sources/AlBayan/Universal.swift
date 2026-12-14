@@ -209,7 +209,7 @@ enum SheikhUniversal {
         let tokens = LibraryStore.tokens(query)
         var lines: [String] = []
         let dated = records.compactMap { $0.publishedDate }
-        lines.append("مقارنة مصادري يا شيخ: \(records.count) مصدراً قرأته\(dated.isEmpty ? " بلا تاريخ نشر ظاهر" : "، تواريخ نشر ظاهرة: \(dated.prefix(4).joined(separator: "، "))"). الأحدث ليس الأصح دائماً؛ انظر التاريخ والرابط.")
+        lines.append("مقارنة مصادري يا شيخ: \(SheikhEntityPolicy.counted(records.count, one: "مصدر واحد قرأته", two: "مصدران قرأتهما", few: "مصادر قرأتها", many: "مصدراً قرأته", hundred: "مصدر قرأته"))\(dated.isEmpty ? " بلا تاريخ نشر ظاهر" : "، تواريخ نشر ظاهرة: \(dated.prefix(4).joined(separator: "، "))"). الأحدث ليس الأصح دائماً؛ انظر التاريخ والرابط.")
         // كلمات السؤال التي تتفق عليها أغلب المصادر لفظياً.
         let agreed = tokens.filter { token in
             records.filter {
